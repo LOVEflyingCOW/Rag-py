@@ -59,6 +59,20 @@ class TestKBListAndDetail:
         assert r.status_code in (200, 404, 400), r.status_code
 
 
+class TestKBTenantIsolation:
+    async def test_get_other_owner_kb_detail_hidden(self, api_client, test_user, admin_user):
+        """他人私有的 KB 详情必须对非属主隐藏存在性 (404)，防越权/IDOR"""
+        r = await api_client.post(KB_PREFIX,
+                                  json={"name": "cross-detail"},
+                                  headers=admin_user.auth_headers)
+        kb_id = (r.json().get("data") or {}).get("id")
+        assert kb_id, f"创建失败 {r.text}"
+
+        d = await api_client.get(f"{KB_PREFIX}/{kb_id}",
+                                 headers=test_user.auth_headers)
+        assert d.status_code == 404, d.text
+
+
 class TestKBDelete:
     async def test_delete_other_owner_forbidden(self, api_client, test_user, admin_user):
         """admin 创建的 kb, test_user 删不掉 (权限 403 或业务层返回 success=False)"""

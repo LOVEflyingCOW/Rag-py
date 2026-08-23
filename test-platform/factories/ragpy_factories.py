@@ -179,7 +179,6 @@ class DocumentFactory(BaseAsyncFactory):
         }.get(o.file_type, "application/octet-stream")
     )
     file_size = factory.LazyAttribute(lambda _: random.randint(1_000, 5_000_000))
-    size_bytes = factory.LazyAttribute(lambda o: o.file_size)
     description = factory.LazyAttribute(lambda _: fake.sentence(nb_words=10))
     content_text = factory.LazyAttribute(lambda _: fake.text(max_nb_chars=3000))
     status = factory.LazyAttribute(

@@ -21,12 +21,12 @@ if str(BACKEND) not in sys.path:
 @pytest.mark.load
 @pytest.mark.slow
 class TestConcurrentHealthz:
-    """大量并发 /healthz/live 打一下, 验证 ASGITransport + 中间件不会死锁."""
+    """大量并发 /health/liveness 打一下, 验证 ASGITransport + 中间件不会死锁."""
 
     @pytest.mark.parametrize("n", [20, 50])
     async def test_concurrent_liveness(self, api_client, n):
         async def one():
-            r = await api_client.get("/healthz/live")
+            r = await api_client.get("/health/liveness")
             return r.status_code
 
         statuses = await asyncio.gather(*[one() for _ in range(n)])
@@ -53,7 +53,7 @@ class TestConcurrentAuthRegister:
 
         async def one():
             try:
-                r = await api_client.post("/auth/register", json=dict(payload), headers=headers)
+                r = await api_client.post("/api/v1/auth/register", json=dict(payload), headers=headers)
                 return r.status_code
             except Exception:
                 return 0

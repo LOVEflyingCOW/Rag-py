@@ -27,6 +27,7 @@ from app.core.logging import logger
 from app.models.entities.document import DocumentChunk, Document
 from app.models.entities.knowledge_base import KnowledgeBase
 from app.processors import EmbeddingService
+from app.services.access import kb_readable
 
 
 class PgVectorSearch:
@@ -42,9 +43,31 @@ class PgVectorSearch:
     L2_DISTANCE = "<->"
     INNER_PRODUCT = "<#>"
 
+    _METRIC_METHODS = {
+        COSINE_DISTANCE: "cosine_distance",
+        L2_DISTANCE: "l2_distance",
+        INNER_PRODUCT: "max_inner_product",
+    }
+
     def __init__(self, db: AsyncSession, metric: str = COSINE_DISTANCE):
         self.db = db
         self.metric = metric
+        self._order_desc = metric == self.INNER_PRODUCT
+
+    def _distance_expr(self, vector_str: str):
+        """pgvector 距离表达式。SQLAlchemy 的 Vector 类型通过比较器方法暴露
+        cosine_distance / l2_distance / max_inner_product，不能对运算符字符串
+        直接 getattr。
+        """
+        method_name = self._METRIC_METHODS.get(self.metric)
+        if method_name is None:
+            raise ValueError(f"Unsupported pgvector distance metric: {self.metric}")
+        comparator = getattr(DocumentChunk.embedding, method_name, None)
+        if comparator is None:
+            raise RuntimeError(
+                "DocumentChunk.embedding does not expose pgvector distance comparators"
+            )
+        return comparator(vector_str)
 
     async def search(
         self,
@@ -66,9 +89,9 @@ class PgVectorSearch:
             List of dicts with keys: chunk_id, document_id, content, distance, score
         """
         vector_str = f"[{','.join(str(v) for v in query_vector)}]"
-        
-        distance_expr = getattr(DocumentChunk.embedding, self.metric)(vector_str)
-        
+
+        distance_expr = self._distance_expr(vector_str)
+
         query = (
             select(
                 DocumentChunk.id.label("chunk_id"),
@@ -79,9 +102,11 @@ class PgVectorSearch:
             )
             .where(DocumentChunk.knowledge_base_id == kb_id)
             .where(DocumentChunk.embedding.isnot(None))
-            .order_by(distance_expr)
-            .limit(top_k * 5)  # 多取一些用于重排序
         )
+
+        # 余弦距离 / L2 距离越小越相似，内积越大越相似
+        query = query.order_by(distance_expr.desc() if self._order_desc else distance_expr)
+        query = query.limit(top_k * 5)  # 多取一些用于重排序
         
         result = await self.db.execute(query)
         rows = result.fetchall()
@@ -148,6 +173,31 @@ class PgFullTextSearch:
         self.db = db
         self.language = language
 
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        """将文本切分为可供默认解析器索引的 token。
+
+        PostgreSQL 默认解析器会把无空格的中文整句视为单个长词位，导致
+        中文无法检索。这里对中文按 bigram 切分并用空格分隔，使默认解析器
+        能正确建立和查询中文 token；英文与数字保持原样。
+        """
+        if not text:
+            return []
+        tokens: List[str] = []
+        for seg in re.findall(r"[A-Za-z]+|\d+|[\u4e00-\u9fa5]+", text):
+            if re.search(r"[\u4e00-\u9fa5]", seg):
+                if len(seg) == 1:
+                    tokens.append(seg)
+                else:
+                    tokens.extend(seg[i:i + 2] for i in range(len(seg) - 1))
+            else:
+                tokens.append(seg.lower())
+        return tokens
+
+    @staticmethod
+    def _to_fts_text(text: str) -> str:
+        return " ".join(PgFullTextSearch._tokenize(text))
+
     async def index_document(
         self,
         chunk_id: int,
@@ -160,6 +210,8 @@ class PgFullTextSearch:
             chunk_id: 文档块 ID
             content: 文档内容
         """
+        fts_content = self._to_fts_text(content)
+
         query = text("""
             UPDATE chunks
             SET search_vector = to_tsvector(:language, :content)
@@ -168,7 +220,7 @@ class PgFullTextSearch:
         
         await self.db.execute(query, {
             "language": self.language,
-            "content": content,
+            "content": fts_content,
             "chunk_id": chunk_id,
         })
         await self.db.commit()
@@ -248,40 +300,17 @@ class PgFullTextSearch:
         return results
 
     def _preprocess_query(self, query: str) -> str:
-        """
-        预处理查询文本，支持中文分词
+        """预处理查询文本，与 bigram 索引保持一致。
 
-        PostgreSQL FTS 默认分词器不支持中文，
-        我们需要将中文查询拆分为字符并使用 '|' 连接 (OR 逻辑)
-        或者使用 '&' 连接 (AND 逻辑)
+        中文按 bigram 切分后用 AND 连接（短语级匹配），英文/数字 token
+        同样使用 AND 连接，避免此前单字 OR 造成的低召回/高噪声。
         """
         if not query:
             return ""
-        
-        # 检测是否包含中文
-        has_chinese = bool(re.search(r'[\u4e00-\u9fa5]', query))
-        
-        if has_chinese:
-            # 中文处理：将每个字符用 '|' 连接 (OR 逻辑)
-            # 或者将连续中文字符组合在一起
-            tokens = []
-            # 提取中文子串和英文单词
-            segments = re.findall(r'[\u4e00-\u9fa5]+|[a-zA-Z]+|\d+', query)
-            
-            for seg in segments:
-                if re.search(r'[\u4e00-\u9fa5]', seg):
-                    # 中文段：每个字符单独处理，用 | 连接
-                    chars = [c for c in seg]
-                    tokens.append(" | ".join(chars))
-                else:
-                    # 英文/数字段：直接使用
-                    tokens.append(seg)
-            
-            return " & ".join(tokens)
-        else:
-            # 纯英文：使用默认处理
-            # 将空格替换为 & (AND 逻辑)，或者保持空格让 PostgreSQL 处理
-            return query.strip().replace(" ", " & ")
+        tokens = self._tokenize(query)
+        if not tokens:
+            return ""
+        return " & ".join(tokens)
 
     def _extract_snippet(self, content: str, query: str, context: int = 100) -> str:
         """
@@ -340,7 +369,7 @@ class PostgreSQLHybridSearch:
 
     def __init__(self, db: AsyncSession):
         self.db = db
-        self.embedding = EmbeddingService()
+        self.embedding = EmbeddingService.from_settings(settings)
         self.vector_search = PgVectorSearch(db)
         self.fts_search = PgFullTextSearch(db)
 
@@ -492,18 +521,8 @@ class PostgreSQLHybridSearch:
     async def _check_permission(
         self, kb_id: int, user_id: Optional[int]
     ) -> Optional[KnowledgeBase]:
-        """检查用户是否有权访问知识库"""
-        result = await self.db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
-        if kb is None:
-            return None
-        if kb.is_public:
-            return kb
-        if user_id is not None and kb.user_id == user_id:
-            return kb
-        return None
+        """检查用户是否有权访问知识库（含租户隔离）。"""
+        return await kb_readable(self.db, kb_id, user_id)
 
     def _linear_weighted_fusion(
         self,

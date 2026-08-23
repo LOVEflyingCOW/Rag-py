@@ -24,6 +24,7 @@ from app.processors import (
     VectorStoreManager,
     SUPPORTED_EXTENSIONS,
 )
+from app.services.access import kb_readable, requires_kb_owner_or_admin
 
 
 class DocumentService:
@@ -62,18 +63,11 @@ class DocumentService:
     # ============================================================
     # 权限检查
     # ============================================================
-    async def _check_kb_owner(self, kb_id: int, user_id: int) -> Optional[KnowledgeBase]:
-        """检查用户是否为知识库所有者"""
-        result = await self.db.execute(
-            select(KnowledgeBase).where(
-                KnowledgeBase.id == kb_id,
-                KnowledgeBase.user_id == user_id,
-            )
-        )
-        kb = result.scalars().first()
-        return kb
+    async def _check_kb_owner(self, kb_id: int, user_id: int, is_admin: bool = False) -> Optional[KnowledgeBase]:
+        """检查用户是否为知识库所有者或管理员"""
+        return await requires_kb_owner_or_admin(self.db, kb_id, user_id=user_id, is_admin=is_admin)
 
-    async def _check_document_owner(self, doc_id: int, user_id: int) -> Optional[Document]:
+    async def _check_document_owner(self, doc_id: int, user_id: int, is_admin: bool = False) -> Optional[Document]:
         result = await self.db.execute(
             select(Document).where(Document.id == doc_id)
         )
@@ -81,13 +75,9 @@ class DocumentService:
         if doc is None:
             return None
         # 通过知识库检查权限
-        result = await self.db.execute(
-            select(KnowledgeBase).where(
-                KnowledgeBase.id == doc.knowledge_base_id,
-                KnowledgeBase.user_id == user_id,
-            )
+        kb = await requires_kb_owner_or_admin(
+            self.db, doc.knowledge_base_id, user_id=user_id, is_admin=is_admin
         )
-        kb = result.scalars().first()
         return doc if kb else None
 
     # ============================================================
@@ -103,6 +93,7 @@ class DocumentService:
         user_id: int,
         filename: str,
         file_content: bytes,
+        is_admin: bool = False,
     ) -> Optional[Tuple[Document, str]]:
         """准备文件上传 — 保存文件 + 创建 Document 记录 (status=processing)
 
@@ -111,7 +102,7 @@ class DocumentService:
         Returns: (Document, file_path) 或 None (权限不足)
         """
         # 1. 权限检查
-        kb = await self._check_kb_owner(kb_id, user_id)
+        kb = await self._check_kb_owner(kb_id, user_id, is_admin=is_admin)
         if kb is None:
             return None
 
@@ -156,18 +147,19 @@ class DocumentService:
         file_content: bytes,
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
+        is_admin: bool = False,
     ) -> Optional[Document]:
         """处理文件上传
 
         流程:
-        1. 检查权限（必须是知识库所有者）
+        1. 检查权限（必须是知识库所有者或管理员）
         2. 保存文件到磁盘
         3. 在数据库中创建 Document 记录（状态 pending）
         4. 提取文本 + 分块 + 向量化 + 建立向量索引
         5. 更新 Document 状态为 processed
         """
         # 1. 权限检查
-        kb = await self._check_kb_owner(kb_id, user_id)
+        kb = await self._check_kb_owner(kb_id, user_id, is_admin=is_admin)
         if kb is None:
             return None
 
@@ -292,6 +284,95 @@ class DocumentService:
             await self.db.refresh(doc)
             raise
 
+    async def ingest_text(
+        self,
+        kb_id: int,
+        filename: str,
+        text: str,
+        description: Optional[str] = None,
+    ) -> Optional[Document]:
+        """把给定文本作为文档入库并建立索引。
+
+        供 Shopify webhook 等「已通过签名 token 授权」的同步场景使用，
+        不校验 owner（授权由调用方保证），但要求目标知识库存在。
+        """
+        result = await self.db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
+        )
+        kb = result.scalars().first()
+        if kb is None:
+            return None
+
+        if not text or len(text.strip()) < 10:
+            return None
+
+        doc = Document(
+            knowledge_base_id=kb_id,
+            filename=filename,
+            file_path=None,
+            file_type="txt",
+            description=description,
+            content_text=text[:500000],
+            status="processing",
+            total_chunks=0,
+        )
+        self.db.add(doc)
+        await self.db.flush()
+
+        chunks_data = self.processor.split_chunks(
+            text,
+            chunk_size=kb.chunk_size,
+            chunk_overlap=kb.chunk_overlap,
+        )
+        if not chunks_data:
+            doc.status = "processed"
+            await self.db.commit()
+            await self.db.refresh(doc)
+            return doc
+
+        chunk_texts = [c["content"] for c in chunks_data]
+        vectors = self.embedding.encode(chunk_texts)
+
+        store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
+        metadata_list = []
+        chunk_objs = []
+        for i, (chunk_info, vec) in enumerate(zip(chunks_data, vectors)):
+            chunk_obj = Chunk(
+                document_id=doc.id,
+                knowledge_base_id=kb_id,
+                content=chunk_info["content"],
+                chunk_index=chunk_info["index"],
+                vector_index=-1,
+                metadata_="",
+            )
+            self.db.add(chunk_obj)
+            chunk_objs.append(chunk_obj)
+            metadata_list.append({
+                "chunk_id_placeholder": i,
+                "document_id": doc.id,
+                "knowledge_base_id": kb_id,
+                "document_filename": filename,
+                "content": chunk_info["content"],
+            })
+
+        await self.db.flush()
+        for i, chunk_obj in enumerate(chunk_objs):
+            metadata_list[i]["chunk_id"] = chunk_obj.id
+
+        vector_indices = store.add(vectors, metadata_list)
+        for chunk_obj, v_idx in zip(chunk_objs, vector_indices):
+            chunk_obj.vector_index = v_idx
+        self.vector_manager.save(kb_id)
+
+        doc.status = "processed"
+        doc.total_chunks = len(chunk_objs)
+        kb.total_documents = (kb.total_documents or 0) + 1
+        kb.total_chunks = (kb.total_chunks or 0) + len(chunk_objs)
+
+        await self.db.commit()
+        await self.db.refresh(doc)
+        return doc
+
     # ============================================================
     # 查询
     # ============================================================
@@ -303,16 +384,9 @@ class DocumentService:
         page_size: int = 20,
     ) -> Tuple[List[Document], int]:
         """获取知识库的文档列表"""
-        # 权限: 可以访问自己的知识库 + 公开知识库
-        result = await self.db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
+        # 权限: 统一走 kb_readable（含租户隔离）
+        kb = await kb_readable(self.db, kb_id, user_id)
         if kb is None:
-            return [], 0
-
-        can_access = (user_id is not None and kb.user_id == user_id) or kb.is_public
-        if not can_access:
             return [], 0
 
         total_result = await self.db.execute(
@@ -345,17 +419,8 @@ class DocumentService:
         if doc is None:
             return None
 
-        result = await self.db.execute(
-            select(KnowledgeBase).where(
-                KnowledgeBase.id == doc.knowledge_base_id
-            )
-        )
-        kb = result.scalars().first()
-        if kb is None:
-            return None
-
-        can_access = (user_id is not None and kb.user_id == user_id) or kb.is_public
-        return doc if can_access else None
+        kb = await kb_readable(self.db, doc.knowledge_base_id, user_id)
+        return doc if kb else None
 
     async def get_document_chunks(
         self,
@@ -387,9 +452,9 @@ class DocumentService:
     # ============================================================
     # 删除
     # ============================================================
-    async def delete_document(self, doc_id: int, user_id: int) -> bool:
-        """删除文档（仅知识库所有者）"""
-        doc = await self._check_document_owner(doc_id, user_id)
+    async def delete_document(self, doc_id: int, user_id: int, is_admin: bool = False) -> bool:
+        """删除文档（仅知识库所有者或管理员）"""
+        doc = await self._check_document_owner(doc_id, user_id, is_admin=is_admin)
         if doc is None:
             return False
 
@@ -466,9 +531,9 @@ class DocumentService:
         await self.db.commit()
         return True
 
-    async def delete_all_for_kb(self, kb_id: int, user_id: int) -> int:
+    async def delete_all_for_kb(self, kb_id: int, user_id: int, is_admin: bool = False) -> int:
         """删除知识库下的所有文档"""
-        kb = await self._check_kb_owner(kb_id, user_id)
+        kb = await self._check_kb_owner(kb_id, user_id, is_admin=is_admin)
         if kb is None:
             return 0
 
@@ -478,7 +543,7 @@ class DocumentService:
         docs = docs_result.scalars().all()
         count = 0
         for doc in docs:
-            if await self.delete_document(doc.id, user_id):
+            if await self.delete_document(doc.id, user_id, is_admin=is_admin):
                 count += 1
 
         # 删除向量存储
@@ -499,15 +564,9 @@ class DocumentService:
         min_score: float = 0.0,
     ) -> List[Dict[str, Any]]:
         """在知识库中进行语义搜索"""
-        # 权限检查
-        result = await self.db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
+        # 权限检查: 统一走 kb_readable（含租户隔离）
+        kb = await kb_readable(self.db, kb_id, user_id)
         if kb is None:
-            return []
-        can_access = (user_id is not None and kb.user_id == user_id) or kb.is_public
-        if not can_access:
             return []
 
         # 检查知识库是否有分块

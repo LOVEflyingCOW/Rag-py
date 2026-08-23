@@ -1,25 +1,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional
 
-# Pydantic v1/v2 兼容: 项目固定 Pydantic v1.10+ (Py3.7 可用), 优先走 v1 语义
-from pydantic import BaseModel, Field, EmailStr, validator  # noqa: F401
+from pydantic import BaseModel, Field
 
-# v2 名称在 v1 中的别名映射
-try:
-    from pydantic import field_validator  # v2+
-except ImportError:  # pragma: no cover - v1 fallback
-    field_validator = validator  # type: ignore
-
-try:
-    from pydantic import ConfigDict  # v2+
-except ImportError:  # pragma: no cover - v1 fallback
-    # v1 直接在模型里用 class Config: 定义，这里只提供占位以支持导入
-    def ConfigDict(**kwargs):  # type: ignore
-        return kwargs
-
-from app.models.response import ApiResponse
+from app.models.schemas._compat import ORMBaseModel, PYDANTIC_V2, field_validator
+from app.core.security import is_weak_password, contains_blocked_input
 
 
 class UserRegister(BaseModel):
@@ -29,18 +16,39 @@ class UserRegister(BaseModel):
     password: str = Field(..., min_length=6, max_length=128, description="密码 (6-128 字符)")
     confirm_password: str = Field(..., description="确认密码")
 
-    @field_validator("confirm_password")
+    @field_validator("password")
     @classmethod
-    def passwords_match(cls, v, values=None, **kwargs):
-        # v1: values 是第二个参数 (dict); v2: values 在 info.data 下
-        password = None
-        if values is not None and isinstance(values, dict):
-            password = values.get("password")  # v1 路径
-        elif hasattr(kwargs.get("info", object()), "data"):  # v2 路径
-            password = kwargs["info"].data.get("password")
-        if password is not None and v != password:
-            raise ValueError("两次输入的密码不一致")
+    def password_not_weak(cls, v):
+        if is_weak_password(v):
+            raise ValueError("密码过于简单，请使用更强的密码")
         return v
+
+    @field_validator("username")
+    @classmethod
+    def username_no_blocked_input(cls, v):
+        if contains_blocked_input(v):
+            raise ValueError("用户名包含非法字符")
+        return v
+
+    if PYDANTIC_V2:
+
+        @field_validator("confirm_password")
+        @classmethod
+        def passwords_match(cls, v, info):
+            password = info.data.get("password") if info else None
+            if password is not None and v != password:
+                raise ValueError("两次输入的密码不一致")
+            return v
+
+    else:
+
+        @field_validator("confirm_password")
+        @classmethod
+        def passwords_match(cls, v, values):
+            password = values.get("password") if isinstance(values, dict) else None
+            if password is not None and v != password:
+                raise ValueError("两次输入的密码不一致")
+            return v
 
 
 class UserLogin(BaseModel):
@@ -49,7 +57,7 @@ class UserLogin(BaseModel):
     password: str = Field(..., description="密码")
 
 
-class UserInfo(BaseModel):
+class UserInfo(ORMBaseModel):
     """用户信息响应"""
     id: int
     username: str
@@ -58,13 +66,6 @@ class UserInfo(BaseModel):
     is_admin: bool
     created_at: datetime
     updated_at: Optional[datetime] = None
-
-    # v1/v2 双写法: Pydantic v1 识别 class Config; v2 识别 model_config = ConfigDict
-    class Config:
-        orm_mode = True
-
-    # v2 占位 (v1 会忽略这个非 dunder 类属性)
-    model_config = ConfigDict(from_attributes=True)
 
 
 class TokenData(BaseModel):

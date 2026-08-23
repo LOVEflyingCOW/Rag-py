@@ -75,42 +75,48 @@ def register_fixtures(registry, cfg: dict) -> None:
     def fake_redis() -> FakeRedis:
         return FakeRedis()
 
-    # ---- mock_redis_module (monkeypatch 到 app.core.redis / app.core.security) ----
+    # ---- mock_redis_module (对齐 app.core.redis 当前 API: get_redis_client / is_redis_available) ----
     def mock_redis_module(fake_redis: FakeRedis, monkeypatch):
-        class _Pool:
-            def get_connection(self, *a, **kw):
-                return fake_redis
+        class _AsyncClient:
+            """包装 sync FakeRedis，暴露 redis.asyncio.Redis 所需的 await 风格方法"""
 
-            async def get(self, key):
-                return await fake_redis.aget(key)
+            def __init__(self, store: FakeRedis):
+                self._store = store
 
             async def set(self, key, value, ex=None, px=None, nx=False, xx=False):
-                return fake_redis.set(key, value, ex=ex, px=px, nx=nx, xx=xx)
+                return self._store.set(key, value, ex=ex, px=px, nx=nx, xx=xx)
+
+            async def get(self, key):
+                return self._store.get(key)
 
             async def delete(self, *keys):
-                return fake_redis.delete(*keys)
+                return self._store.delete(*keys)
 
             async def exists(self, key):
-                return fake_redis.exists(key)
+                return self._store.exists(key)
 
-        pool = _Pool()
-        # 尝试 patch app.core.redis，找不到就静默跳过（新项目可能叫别的模块）
-        for mod_name in ("app.core.redis",):
-            try:
-                m = __import__(mod_name, fromlist=["*"])
-                monkeypatch.setattr(m, "redis_pool", pool, raising=False)
-                monkeypatch.setattr(m, "get_redis_pool", lambda *a, **kw: pool, raising=False)
-            except Exception:
-                pass
-        # security 模块: revoke_sync/async 用到的单例
-        for mod_name in ("app.core.security",):
-            try:
-                m = __import__(mod_name, fromlist=["*"])
-                monkeypatch.setattr(m, "_redis_sync", fake_redis, raising=False)
-                monkeypatch.setattr(m, "_redis_async_pool", pool, raising=False)
-            except Exception:
-                pass
-        return pool
+            async def ping(self):
+                return True
+
+            async def info(self, section=None):
+                return {}
+
+            async def scan_iter(self, match=None, count=None):
+                if False:  # pragma: no cover — 空异步生成器
+                    yield None
+
+        client = _AsyncClient(fake_redis)
+        # 关键约定：默认 is_redis_available() == False，security/cache/rate_limit
+        # 全部走内存降级路径，不碰真实 Redis（这正好是 redis.py 的优雅降级设计）。
+        try:
+            m = __import__("app.core.redis", fromlist=["*"])
+            monkeypatch.setattr(m, "_redis_client", client, raising=False)
+            monkeypatch.setattr(m, "_redis_available", False, raising=False)
+            monkeypatch.setattr(m, "get_redis_client", lambda *a, **kw: client, raising=False)
+            monkeypatch.setattr(m, "is_redis_available", lambda *a, **kw: False, raising=False)
+        except Exception:
+            pass
+        return client
 
     registry.register("fake_redis", fake_redis, scope="function")
     registry.register("mock_redis_module", mock_redis_module, scope="function")

@@ -1,0 +1,107 @@
+# ============================================================
+#  Golden Set 数据外置 (TD-2)
+#  原 golden_dataset.py 里的 GOLDEN_DOCUMENTS / GOLDEN_QUERIES +
+#  MockEmbedding/RAGPipeline 配置参数全部搬到这里。
+#  golden_dataset.py 现在只是一个 loader（通用内核 🟦），
+#  新项目接入只要替换本 YAML 即可，不用动 Python 代码。
+# ============================================================
+#
+# content 为什么用单行双引号字符串:
+#   原 Python 用隐式字符串拼接（相邻字面量自动连接，无分隔符）:
+#       "abc。" "def"  →  "abc。def"
+#   YAML 的 `>-` / `>` 折叠标量会把换行替换成空格:
+#       >-
+#         abc。
+#         def   →  "abc。 def"   ← 多了空格!
+#   空格会让 MockEmbeddingProvider 的 ngram 结果变化 → 向量不同 →
+#   snapshot 失配 + top-k 召回可能受影响。
+#   所以 content 必须单行写，保证和原 Python 字面量逐字符一致。
+#   （YAML 双引号字符串支持任意长行，可读性略差但正确性优先）
+# ------------------------------------------------------------
+
+# ------------------------------------------------------------
+#  Golden Set 文档（6 篇，主题互斥，关键词明确）
+#  设计原则:
+#    1. 确定性优先: 每篇文档是一段独立、关键词明确的纯文本；
+#       MockEmbeddingProvider(dim=384, seed=42) 用 hash+ngram 累加，
+#       「query 和对应 doc 共享 ngram」→ top-1 必然命中。
+#    2. 主题互斥: 6 篇文档覆盖 6 个不相关主题，避免向量空间重叠误命中。
+#    3. 中英混合: 6 篇里 5 中文 + 1 英文，验证 Mock Embedding 的中英文兼容。
+# ------------------------------------------------------------
+documents:
+  - filename: rag_intro.txt
+    content: "RAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知识库中检索相关文档片段，再将检索到的上下文与原始问题一起送入大语言模型（LLM）生成最终回答。RAG 解决了大模型的幻觉问题、知识时效性问题、私有数据无法访问问题。典型的 RAG 链路包含：文档切分、向量化、向量存储、相似度检索、上下文组装、LLM 生成。"
+
+  - filename: vector_db.txt
+    content: "向量数据库是专门存储和检索高维向量的数据库系统。常见向量数据库有 FAISS、Milvus、Chroma、pgvector、Qdrant 等。向量检索的核心是相似度计算，主要方法包括余弦相似度、内积、L2 距离。为了加速检索，向量数据库通常使用近似最近邻（ANN）算法，如 HNSW、IVF、PQ 量化等。pgvector 是 PostgreSQL 的向量扩展，支持 ivfflat 和 hnsw 索引。"
+
+  - filename: fastapi_perf.txt
+    content: "FastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSession 替代同步 Session；3) 连接池配置 pool_size + max_overflow 控制数据库连接数；4) 用 Redis 实现 Cache-Aside 缓存热点数据；5) 用 pydantic v2 的 model_validate 替代 parse_obj 提升序列化性能；6) 使用 uvicorn + gunicorn 多 worker 部署；7) 中间件层做限流（slowapi）和鉴权（jwt）避免无效请求打到业务逻辑。"
+
+  - filename: redis_cache.txt
+    content: "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Aside 模式：先读缓存，未命中读 DB 后回写缓存，写操作先更 DB 再删缓存；Write-Through 模式：写操作同时更新缓存和 DB，由缓存层保证一致性。"
+
+  - filename: celery_async.txt
+    content: "Celery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/RabbitMQ）、Worker（任务执行者）、Beat（定时调度器）、Backend（结果存储）。Celery 队列分组：在 task 装饰器里指定 queue 名称，启动 worker 时用 -Q 指定消费队列，实现「审计」「文档」「默认」三类任务独立扩缩容。任务幂等性：用 task_id 或业务唯一键做去重，避免重试导致重复执行。"
+
+  - filename: test_pyramid.txt
+    content: "Test Pyramid（测试金字塔）是测试分层架构的经典模型：底层是大量快速的单元测试（Unit Tests），覆盖单个函数/类的逻辑；中间是适量的集成测试（Integration Tests），覆盖多模块协作；顶层是少量端到端测试（E2E Tests），覆盖完整业务流程。测试金字塔的关键原则：单元测试占比 70%，集成测试 20%，E2E 10%。反模式：冰激凌甜筒（手动测试多、自动化少）和倒金字塔（E2E 多、单元少）。"
+
+
+# ------------------------------------------------------------
+#  Golden Set 查询（8 条：6 直接命中 + 2 模糊）
+#  - 有 expected_top_filename 的：top-k 必须包含该文档（召回断言）
+#  - expected_top_filename 为 null 的：仅做 snapshot 稳定性回归，不强制 top-1
+# ------------------------------------------------------------
+queries:
+  - query: 什么是RAG系统
+    expected_top_filename: rag_intro.txt
+    description: 中文直接命中-RAG介绍
+
+  - query: RAG如何解决大模型幻觉问题
+    expected_top_filename: rag_intro.txt
+    description: 中文语义-RAG幻觉
+
+  - query: 向量检索和相似度计算
+    expected_top_filename: vector_db.txt
+    description: 中文直接命中-向量数据库
+
+  - query: 如何优化FastAPI的响应速度
+    expected_top_filename: fastapi_perf.txt
+    description: 中文直接命中-FastAPI性能
+
+  - query: Redis缓存穿透怎么解决
+    expected_top_filename: redis_cache.txt
+    description: 中文直接命中-Redis缓存
+
+  - query: Celery任务队列如何分组
+    expected_top_filename: celery_async.txt
+    description: 中文直接命中-Celery异步
+
+  - query: 测试金字塔的分层比例
+    expected_top_filename: test_pyramid.txt
+    description: 中文直接命中-测试金字塔
+
+  # 模糊查询：不强制 top-1，只做 snapshot 稳定性回归
+  - query: embedding model selection for chinese
+    expected_top_filename: null
+    description: 英文模糊查询-不强制top1
+
+
+# ------------------------------------------------------------
+#  Snapshot / Mock / RAG 配置（必须固定，改动会让 snapshot 失效）
+#  这些参数原本是 golden_dataset.py 里的 Python 常量，现在外置到 YAML，
+#  让「数据 + 测试参数」一起随项目走，新项目改 YAML 即可，不用改代码。
+# ------------------------------------------------------------
+config:
+  # snapshot 文件名（相对于 backend/tests/snapshots/）
+  snapshot_file_name: golden_rag_snapshot.json
+
+  # MockEmbedding 参数（必须固定）
+  mock_embedding_dim: 384
+  mock_embedding_seed: 42
+
+  # RAGPipeline 参数（必须固定）
+  # min_score 关键：设为 0，让所有检索结果都进入 LLM（snapshot 才稳定）
+  rag_top_k: 3
+  rag_min_score: 0.0

@@ -6,7 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import or_, and_, select, delete, func
 
 from app.models.entities.knowledge_base import KnowledgeBase
+from app.models.entities.user import User
 from app.models.schemas import KnowledgeBaseCreate, KnowledgeBaseUpdate
+from app.services.access import (
+    get_user_tenant_id,
+    kb_readable,
+    requires_kb_owner_or_admin,
+)
 
 
 class KnowledgeBaseService:
@@ -17,10 +23,12 @@ class KnowledgeBaseService:
 
     async def create(self, payload: KnowledgeBaseCreate, user_id: Optional[int]) -> KnowledgeBase:
         """创建知识库"""
+        tenant_id = await get_user_tenant_id(self.db, user_id)
         kb = KnowledgeBase(
             name=payload.name,
             description=payload.description,
             user_id=user_id,
+            tenant_id=tenant_id,
             embedding_model=payload.embedding_model or "default",
             chunk_size=payload.chunk_size or 500,
             chunk_overlap=payload.chunk_overlap or 50,
@@ -35,57 +43,12 @@ class KnowledgeBaseService:
         return kb
 
     async def get_by_id(self, kb_id: int, user_id: Optional[int] = None) -> Optional[KnowledgeBase]:
-        """通过 ID 获取知识库（用户仅能访问自己的或公开的）
+        """通过 ID 获取知识库（用户仅能访问自己/同租户的或公开的）
 
-        读多写少场景, 使用 Redis Cache-Aside 缓存 (TTL=60s).
-        用户权限变更时 (update/delete) 主动失效.
+        访问过滤耦合了用户身份与租户，统一走 access.kb_readable，
+        避免使用仅以 kb_id 为 key 的缓存导致跨用户/跨租户元数据泄漏。
         """
-        # 公开知识库或用户自己的知识库 → 缓存
-        if user_id is not None:
-            from app.core.cache import get_kb_cached
-
-            async def _fetch():
-                stmt = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-                stmt = stmt.where(
-                    or_(
-                        KnowledgeBase.user_id == user_id,
-                        KnowledgeBase.is_public == True,
-                    )
-                )
-                result = await self.db.execute(stmt)
-                kb = result.scalars().first()
-                if kb:
-                    return {
-                        "id": kb.id,
-                        "name": kb.name,
-                        "description": kb.description,
-                        "user_id": kb.user_id,
-                        "is_public": kb.is_public,
-                        "status": kb.status,
-                        "total_documents": kb.total_documents,
-                        "total_chunks": kb.total_chunks,
-                        "embedding_model": kb.embedding_model,
-                        "chunk_size": kb.chunk_size,
-                        "chunk_overlap": kb.chunk_overlap,
-                        "created_at": kb.created_at.isoformat() if kb.created_at else None,
-                        "updated_at": kb.updated_at.isoformat() if kb.updated_at else None,
-                    }
-                return None
-
-            cached_data = await get_kb_cached(kb_id, _fetch, ttl=60)
-            if cached_data is None:
-                return None
-
-            # 从缓存数据重建 ORM 对象 (轻量级, 仅用于下游使用)
-            kb = KnowledgeBase()
-            for key, value in cached_data.items():
-                setattr(kb, key, value)
-            return kb
-
-        # 无用户 ID → 直接查 DB (公开知识库无需缓存)
-        stmt = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        result = await self.db.execute(stmt)
-        return result.scalars().first()
+        return await kb_readable(self.db, kb_id, user_id)
 
     async def list(self, user_id: Optional[int] = None,
                    page: int = 1, page_size: int = 20,
@@ -96,12 +59,31 @@ class KnowledgeBaseService:
             (知识库列表, 总条数)
         """
         conditions = []
+        requester_tenant_id: Optional[int] = None
 
         if user_id is not None:
+            requester_tenant_id = await get_user_tenant_id(self.db, user_id)
+            # 自己的知识库（无论公共/私有、是否绑定租户）都可访问
+            # 其他知识库仅当：公开 且（未绑定租户 或 与请求者同租户）
+            public_cond = and_(
+                KnowledgeBase.is_public == True,
+                or_(
+                    KnowledgeBase.tenant_id.is_(None),
+                    KnowledgeBase.tenant_id == requester_tenant_id,
+                ),
+            )
             conditions.append(
                 or_(
                     KnowledgeBase.user_id == user_id,
+                    public_cond,
+                )
+            )
+        else:
+            # 匿名：仅公开且未绑定租户的“全局公开”知识库
+            conditions.append(
+                and_(
                     KnowledgeBase.is_public == True,
+                    KnowledgeBase.tenant_id.is_(None),
                 )
             )
 
@@ -131,16 +113,15 @@ class KnowledgeBaseService:
 
         return items, total
 
-    async def update(self, kb_id: int, payload: KnowledgeBaseUpdate, user_id: int) -> Optional[KnowledgeBase]:
-        """更新知识库（仅限所有者）"""
-        stmt = select(KnowledgeBase).where(
-            and_(
-                KnowledgeBase.id == kb_id,
-                KnowledgeBase.user_id == user_id,
-            )
-        )
-        result = await self.db.execute(stmt)
-        kb = result.scalars().first()
+    async def update(
+        self,
+        kb_id: int,
+        payload: KnowledgeBaseUpdate,
+        user_id: int,
+        is_admin: bool = False,
+    ) -> Optional[KnowledgeBase]:
+        """更新知识库（仅限所有者或管理员）"""
+        kb = await requires_kb_owner_or_admin(self.db, kb_id, user_id=user_id, is_admin=is_admin)
 
         if kb is None:
             return None
@@ -159,19 +140,12 @@ class KnowledgeBaseService:
 
         return kb
 
-    async def delete(self, kb_id: int, user_id: int) -> bool:
-        """删除知识库（仅限所有者）
+    async def delete(self, kb_id: int, user_id: int, is_admin: bool = False) -> bool:
+        """删除知识库（仅限所有者或管理员）
 
         级联删除：文档分块 → 文档 → 会话消息 → 会话 → 知识库
         """
-        stmt = select(KnowledgeBase).where(
-            and_(
-                KnowledgeBase.id == kb_id,
-                KnowledgeBase.user_id == user_id,
-            )
-        )
-        result = await self.db.execute(stmt)
-        kb = result.scalars().first()
+        kb = await requires_kb_owner_or_admin(self.db, kb_id, user_id=user_id, is_admin=is_admin)
 
         if kb is None:
             return False

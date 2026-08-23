@@ -100,7 +100,7 @@ class RAGPipeline:
         embedding: Optional[EmbeddingService] = None,
         vector_manager: Optional[VectorStoreManager] = None,
     ):
-        self.embedding = embedding or EmbeddingService()
+        self.embedding = embedding or EmbeddingService.from_settings(settings)
         self.vector_manager = vector_manager or VectorStoreManager(settings.VECTOR_STORE_DIR)
         self.vectors = self.vector_manager  # 向后兼容别名
         self.llm = get_llm_service()
@@ -216,7 +216,7 @@ class RAGPipeline:
           L3. LLM 层面（system prompt + provider 自身规则）
         """
         start = time.perf_counter()
-        result = RAGPipelineResult(query=query_text, provider=self.llm.provider_name())
+        result = RAGPipelineResult(query=query_text, provider=self.llm.provider_name)
 
         # 拒绝回答的分数阈值（低于此值视为"不够相关"）
         REJECT_SCORE_THRESHOLD = settings.RAG_MIN_SCORE
@@ -311,7 +311,7 @@ class RAGPipeline:
                     "type": "done",
                     "answer": reject_text,
                     "model": "mock-hallucination-filter",
-                    "provider": self.llm.provider_name(),
+                    "provider": self.llm.provider_name,
                     "success": True,
                     "latency_ms": (time.perf_counter() - start) * 1000,
                 }
@@ -323,7 +323,7 @@ class RAGPipeline:
 
             # 3) 流式 LLM
             full_answer = []
-            last_model = self.llm.provider_name()
+            last_model = self.llm.provider_name
             for token in self.llm.chat_stream(messages, temperature=temperature, max_tokens=max_tokens):
                 if not token.success:
                     yield {"type": "error", "message": token.error or "LLM 调用失败"}
@@ -343,7 +343,7 @@ class RAGPipeline:
                 "type": "done",
                 "answer": answer_text,
                 "model": last_model,
-                "provider": self.llm.provider_name(),
+                "provider": self.llm.provider_name,
                 "success": True,
                 "latency_ms": (time.perf_counter() - start) * 1000,
             }

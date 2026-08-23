@@ -92,7 +92,7 @@ async def update_kb(
 ):
     """更新知识库（需要 kb:update 权限；仅限所有者 — Service 层再校验）"""
     service = KnowledgeBaseService(db)
-    kb = await service.update(kb_id, payload, user_id=current_user.user_id)
+    kb = await service.update(kb_id, payload, user_id=current_user.user_id, is_admin=current_user.is_admin)
 
     if kb is None:
         raise HTTPException(
@@ -111,7 +111,7 @@ async def delete_kb(
 ):
     """删除知识库（需要 kb:delete 权限；仅限所有者 — Service 层再校验）"""
     service = KnowledgeBaseService(db)
-    success = await service.delete(kb_id, user_id=current_user.user_id)
+    success = await service.delete(kb_id, user_id=current_user.user_id, is_admin=current_user.is_admin)
 
     if not success:
         raise HTTPException(

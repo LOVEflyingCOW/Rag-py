@@ -28,6 +28,7 @@ from app.models.entities.document import Document, DocumentChunk
 from app.models.entities.knowledge_base import KnowledgeBase
 from app.models.database import _is_sqlite
 from app.processors import EmbeddingService, VectorStoreManager
+from app.services.access import kb_readable, requires_kb_owner_or_admin
 
 # PostgreSQL 原生检索服务 (Phase 4)
 try:
@@ -189,7 +190,7 @@ class RetrievalService:
     @property
     def embedding(self) -> EmbeddingService:
         if self._embedding is None:
-            self._embedding = EmbeddingService()
+            self._embedding = EmbeddingService.from_settings(settings)
         return self._embedding
 
     @property
@@ -227,15 +228,7 @@ class RetrievalService:
 
     # ---------- 权限检查 ----------
     async def _can_access_kb(self, kb_id: int, user_id: Optional[int]) -> Optional[KnowledgeBase]:
-        result = await self.db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
-        kb = result.scalars().first()
-        if kb is None:
-            return None
-        if kb.is_public:
-            return kb
-        if user_id is not None and kb.user_id == user_id:
-            return kb
-        return None
+        return await kb_readable(self.db, kb_id, user_id)
 
     # ---------- 核心: 搜索 (自动选择策略) ----------
     async def search(
@@ -277,7 +270,7 @@ class RetrievalService:
             try:
                 if await self._has_postgres_vectors(kb_id):
                     return await self._search_postgres_native(
-                        kb_id, query_text, top_k, min_score, enable_merge
+                        kb_id, query_text, top_k, min_score, enable_merge, enable_rerank
                     )
             except Exception as e:
                 logger.warning(f"PostgreSQL 原生检索失败，降级到 FAISS: {e}")
@@ -301,6 +294,7 @@ class RetrievalService:
         top_k: int,
         min_score: float,
         enable_merge: bool,
+        enable_rerank: bool,
     ) -> List[RetrievedHit]:
         """
         使用 PostgreSQL 原生检索 (pgvector + FTS)
@@ -328,7 +322,7 @@ class RetrievalService:
 
         # 转换为 RetrievedHit
         hits = []
-        for rank, result in enumerate(fused_results[:top_k], start=1):
+        for result in fused_results:
             hits.append(RetrievedHit(
                 chunk_id=result["chunk_id"],
                 document_id=result["document_id"],
@@ -339,9 +333,24 @@ class RetrievalService:
                 bm25_score=result.get("fts_score", 0.0),
                 keyword_score=0.0,
                 final_score=result["final_score"],
-                rank=rank,
+                rank=0,
                 search_type="postgres_native",
             ))
+
+        if enable_rerank and hits:
+            query_tokens = self._extract_keywords(query_text)
+            for hit in hits:
+                kw = self._keyword_overlap_score(hit.content, query_tokens) if query_tokens else 0.0
+                hit.keyword_score = kw
+                hit.final_score = (
+                    (1.0 - self.KEYWORD_WEIGHT) * hit.final_score
+                    + self.KEYWORD_WEIGHT * kw
+                )
+            hits.sort(key=lambda h: h.final_score, reverse=True)
+
+        hits = hits[:top_k]
+        for rank, hit in enumerate(hits, start=1):
+            hit.rank = rank
 
         # 合并重叠内容
         if enable_merge and len(hits) > 1:
@@ -707,12 +716,8 @@ class RetrievalService:
         }
 
     # ---------- 管理接口：重建索引 ----------
-    async def rebuild_index(self, kb_id: int, user_id: int) -> bool:
-        result = await self.db.execute(select(KnowledgeBase).where(
-            KnowledgeBase.id == kb_id,
-            KnowledgeBase.user_id == user_id,
-        ))
-        kb = result.scalars().first()
+    async def rebuild_index(self, kb_id: int, user_id: int, is_admin: bool = False) -> bool:
+        kb = await requires_kb_owner_or_admin(self.db, kb_id, user_id=user_id, is_admin=is_admin)
         if kb is None:
             return False
 

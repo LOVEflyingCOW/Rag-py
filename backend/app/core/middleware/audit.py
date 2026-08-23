@@ -59,7 +59,7 @@ def _sanitize_dict(d: dict) -> None:
 
 
 def _extract_user_id_from_token(auth_header: str) -> tuple:
-    """从 Authorization 头快速提取 user_id 和 username (仅解析 JWT payload, 不验签)
+    """从 Authorization 头提取 user_id 和 username (验签后提取 payload)
 
     Returns: (user_id, username) 或 (None, "anonymous")
     """
@@ -70,29 +70,16 @@ def _extract_user_id_from_token(auth_header: str) -> tuple:
     if len(token) < 20:
         return None, "anonymous"
 
+    from app.core.security import decode_token
+    payload = decode_token(token)
+    if not payload or payload.get("type") != "access":
+        return None, "authenticated"
+
     try:
-        import base64
-        # JWT 格式: header.payload.signature
-        parts = token.split(".")
-        if len(parts) != 3:
-            return None, "anonymous"
-
-        # 解码 payload (第二部分)
-        payload_bytes = parts[1]
-        # 补全 base64 padding
-        padding = 4 - len(payload_bytes) % 4
-        if padding != 4:
-            payload_bytes += "=" * padding
-
-        payload_json = base64.urlsafe_b64decode(payload_bytes)
-        payload = json.loads(payload_json)
-
-        user_id = int(payload.get("sub", 0)) if payload.get("sub") else None
+        user_id = int(payload["sub"]) if payload.get("sub") else None
         username = payload.get("username", "authenticated")
-
         return user_id, username
-
-    except Exception:
+    except (KeyError, ValueError, TypeError):
         return None, "authenticated"
 
 
@@ -108,6 +95,31 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
         method = request.method
         client_ip = request.client.host if request.client else "unknown"
         user_agent = request.headers.get("User-Agent", "")[:500]
+
+        # 仅对较小的 JSON 请求记录请求体（避免消费文件/大报文）
+        request_body = None
+        content_length = request.headers.get("content-length", "")
+        content_type = request.headers.get("content-type", "")
+        if (
+            content_length.isdigit()
+            and int(content_length) <= MAX_BODY_SIZE
+            and "application/json" in content_type
+        ):
+            try:
+                raw_body = await request.body()
+                if raw_body:
+                    request_body = _sanitize_body(raw_body.decode("utf-8", errors="ignore"))
+
+                async def _replay_body() -> dict:
+                    return {
+                        "type": "http.request",
+                        "body": raw_body,
+                        "more_body": False,
+                    }
+
+                request = Request(request.scope, receive=_replay_body)
+            except Exception:
+                request_body = None
 
         # 执行请求
         response = await call_next(request)
@@ -131,7 +143,7 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
                 status_code=response.status_code,
                 ip_address=client_ip,
                 user_agent=user_agent,
-                request_body=None,  # 不读取 body (避免 BaseHTTPMiddleware 消费问题)
+                request_body=request_body,
                 response_time_ms=duration_ms,
             )
         except Exception as e:

@@ -18,11 +18,33 @@ from app.api.dependencies import (
     CurrentUser,
     require_permission,
 )
+from app.core.config import settings
 from app.models.response import ApiResponse
 from app.models.schemas import DocumentInfo, DocumentListResponse, DocumentUploadResponse, ChunkInfo, SearchResponse
 from app.services.document_service import DocumentService
+from app.services.access import kb_readable
 
 router = APIRouter(prefix="/knowledge-bases/{kb_id}/documents", tags=["Documents"])
+
+_UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1MB
+
+
+async def _read_limited(file: UploadFile, limit: int) -> bytes:
+    """分块读取上传文件，超过 limit 时直接拒绝，避免整文件读入内存"""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="文件大小超过限制（最大 %d MB）" % (limit // (1024 * 1024)),
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 # ============================================================
@@ -49,7 +71,7 @@ async def upload_document(
     - 自动按配置的 chunk_size/chunk_overlap 分块
     - 自动向量化并建立 FAISS 索引
     """
-    content = file.file.read()
+    content = await _read_limited(file, settings.MAX_UPLOAD_SIZE)
     filename = file.filename or "unnamed.txt"
 
     service = DocumentService(db)
@@ -62,6 +84,7 @@ async def upload_document(
                 user_id=current_user.user_id,
                 filename=filename,
                 file_content=content,
+                is_admin=current_user.is_admin,
             )
         except Exception as e:
             raise HTTPException(
@@ -107,6 +130,7 @@ async def upload_document(
                     file_content=content,
                     chunk_size=chunk_size,
                     chunk_overlap=chunk_overlap,
+                    is_admin=current_user.is_admin,
                 )
                 message = "文档处理完成 (同步回退): %s, 共 %d 个分块" % (doc.status, doc.total_chunks)
             except Exception as sync_e:
@@ -141,6 +165,7 @@ async def upload_document(
             file_content=content,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
+            is_admin=current_user.is_admin,
         )
     except Exception as e:
         raise HTTPException(
@@ -193,19 +218,17 @@ async def list_documents(
     docs, total = await service.list_documents(kb_id, user_id=user_id, page=page, page_size=page_size)
 
     if docs == [] and total == 0:
-        # 检查是否有权限问题: 先看知识库是否存在且可访问
+        # 检查是否有权限问题: 先看知识库是否存在且可访问（含租户隔离）
         from app.models.entities.knowledge_base import KnowledgeBase
-        result = await db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
-        if kb is None:
+        exists = (await db.execute(
+            select(KnowledgeBase.id).where(KnowledgeBase.id == kb_id)
+        )).first()
+        if exists is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="知识库不存在",
             )
-        can_access = (user_id is not None and kb.user_id == user_id) or kb.is_public
-        if not can_access:
+        if await kb_readable(db, kb_id, user_id) is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="无权访问该知识库",
@@ -324,7 +347,7 @@ async def delete_document(
 ):
     """删除文档（需要 document:delete 权限；仅限所有者 — Service 层再校验）"""
     service = DocumentService(db)
-    success = await service.delete_document(doc_id, user_id=current_user.user_id)
+    success = await service.delete_document(doc_id, user_id=current_user.user_id, is_admin=current_user.is_admin)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -370,17 +393,15 @@ async def search_knowledge_base(
     # 如果没有结果，检查是否有权限问题
     if not results:
         from app.models.entities.knowledge_base import KnowledgeBase
-        result = await db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
-        if kb is None:
+        exists = (await db.execute(
+            select(KnowledgeBase.id).where(KnowledgeBase.id == kb_id)
+        )).first()
+        if exists is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="知识库不存在",
             )
-        can_access = (user_id is not None and kb.user_id == user_id) or kb.is_public
-        if not can_access:
+        if await kb_readable(db, kb_id, user_id) is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="无权访问该知识库",

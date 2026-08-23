@@ -80,7 +80,7 @@ class TestSecurityCore:
         finally:
             # 清理，不污染其他用例
             from app.core.security import _token_hash
-            _blacklist.discard(_token_hash(access))
+            _blacklist.pop(_token_hash(access), None)
 
     def test_a9_revoked_token_returns_none(self):
         from app.core.security import (
@@ -92,7 +92,7 @@ class TestSecurityCore:
             revoke_token(access)
             assert extract_user_from_token(access) is None
         finally:
-            _blacklist.discard(_token_hash(access))
+            _blacklist.pop(_token_hash(access), None)
 
     def test_a10_token_hash_is_sha256_hex(self):
         from app.core.security import create_access_token, hash_token

@@ -327,16 +327,6 @@ async def invalidate_cache(cache_key: str) -> None:
 #  知识库缓存 (热点)
 # ============================================================
 
-async def get_kb_cached(
-    kb_id: int,
-    fetch_fn: Callable[[], Any],
-    ttl: int = 60,
-) -> Any:
-    """获取知识库 (带多级缓存)"""
-    key = f"{_KB_PREFIX}{kb_id}"
-    return await cached_get(key, fetch_fn, ttl=ttl)
-
-
 async def invalidate_kb_cache(kb_id: int) -> None:
     """失效知识库缓存 (更新/删除后调用)"""
     key = f"{_KB_PREFIX}{kb_id}"
@@ -430,7 +420,7 @@ async def clear_embed_cache() -> None:
         redis = get_redis_client()
         if redis is not None:
             try:
-                keys = await redis.keys(f"{_EMBED_PREFIX}*")
+                keys = [key async for key in redis.scan_iter(match=f"{_EMBED_PREFIX}*")]
                 if keys:
                     await redis.delete(*keys)
                     count_l2 = len(keys)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.core.config import settings
 from app.models.response import ApiResponse
@@ -14,12 +14,13 @@ from app.models.schemas import (
     LLMProviderInfo,
 )
 from app.models.entities.user import User
-from app.api.dependencies import get_current_user_optional
+from app.api.dependencies import get_current_user_optional, get_db_dep, CurrentUser
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.processors import ChatMessage
 from app.processors.embedding.embedding_service import EmbeddingService
 from app.processors.retrieval.vector_store import VectorStoreManager
 from app.services.chat_service import RAGPipeline
+from app.services.access import kb_readable
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -34,15 +35,32 @@ _cache = {}
 def _get_pipeline() -> RAGPipeline:
     if "pipeline" not in _cache:
         _cache["pipeline"] = RAGPipeline(
-            embedding=EmbeddingService(),
+            embedding=EmbeddingService.from_settings(settings),
             vector_manager=VectorStoreManager(settings.VECTOR_STORE_DIR),
         )
     return _cache["pipeline"]
 
 
+async def _require_kb_access(
+    db: AsyncSession,
+    kb_id: int,
+    current_user: Optional[CurrentUser],
+) -> None:
+    user_id = current_user.user_id if current_user else None
+    if await kb_readable(db, kb_id, user_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="无权访问该知识库",
+        )
+
+
 # ---------- 1) 主对话接口 ----------
 @router.post("/message", response_model=ApiResponse[ChatResponse])
-async def chat_message(payload: ChatRequest):
+async def chat_message(
+    payload: ChatRequest,
+    current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db_dep),
+):
     """RAG 对话 —— 单轮/多轮对话
 
     流程：
@@ -52,6 +70,8 @@ async def chat_message(payload: ChatRequest):
       4. 可选加入 history 对话
       5. 调 LLM 生成回答
     """
+    await _require_kb_access(db, payload.knowledge_base_id, current_user)
+
     pipeline = _get_pipeline()
 
     # 把请求中的 history 转为 ChatMessage 列表
@@ -100,8 +120,15 @@ async def chat_message(payload: ChatRequest):
 
 # ---------- 2) 仅搜索（不调用 LLM） ----------
 @router.post("/search/{kb_id}", response_model=ApiResponse[dict])
-async def chat_search_only(kb_id: int, payload: dict):
+async def chat_search_only(
+    kb_id: int,
+    payload: dict,
+    current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db_dep),
+):
     """仅做向量搜索 —— 返回 top-k chunks，供前端预览/调试"""
+    await _require_kb_access(db, kb_id, current_user)
+
     query_text = (payload or {}).get("query_text", "")
     if not query_text:
         return ApiResponse[dict](success=False, code=400, message="query_text 不能为空")
@@ -123,7 +150,7 @@ async def get_provider():
     """查看当前 LLM provider / 模型信息"""
     from app.processors import get_llm_service
     llm = get_llm_service()
-    provider_name = llm.provider_name()
+    provider_name = llm.provider_name
 
     has_key = False
     if provider_name == "deepseek":
@@ -163,7 +190,11 @@ async def chat_root():
 
 # ---------- 5) SSE 流式对话接口 ----------
 @router.post("/message/stream")
-async def chat_message_stream(payload: ChatRequest):
+async def chat_message_stream(
+    payload: ChatRequest,
+    current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    db: AsyncSession = Depends(get_db_dep),
+):
     """RAG 流式对话 —— 使用 Server-Sent Events (SSE)
 
     返回流中每一行都是一个 JSON event：
@@ -172,6 +203,8 @@ async def chat_message_stream(payload: ChatRequest):
       {"type": "done", "answer": "...", "model": "..."}
       {"type": "error", "message": "..."}
     """
+    await _require_kb_access(db, payload.knowledge_base_id, current_user)
+
     pipeline = _get_pipeline()
     history: List[ChatMessage] = []
     if payload.history:

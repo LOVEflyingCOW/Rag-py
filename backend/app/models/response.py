@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Generic, TypeVar, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field
+
+from app.models.schemas._compat import ConfigDict
 
 T = TypeVar("T")
 

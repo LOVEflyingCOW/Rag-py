@@ -19,9 +19,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
+import secrets
+import time
 import uuid
 import httpx
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, JSONResponse
@@ -29,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_db_dep
+from app.api.v1.auth import _assign_default_role, _get_user_roles, _save_refresh_token
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.redis import get_redis_client, is_redis_available
@@ -41,6 +47,83 @@ from app.models.entities.user import User
 from app.models.response import ApiResponse
 
 router = APIRouter(prefix="/oauth", tags=["OAuth2"])
+
+# Redis 不可用时的进程内 state 降级存储 (TTL 5min)
+# state -> (provider, nonce, exp)
+_auth_state: Dict[str, Tuple[str, str, float]] = {}
+_auth_state_lock = asyncio.Lock()
+
+_STATE_TTL = 300
+
+
+def _prune_state() -> None:
+    now = time.time()
+    for s in [s for s, (_, _, exp) in _auth_state.items() if exp <= now]:
+        _auth_state.pop(s, None)
+
+
+async def _store_state(state: str, provider: str, nonce: str) -> None:
+    async with _auth_state_lock:
+        _prune_state()
+        _auth_state[state] = (provider, nonce, time.time() + _STATE_TTL)
+
+    if is_redis_available():
+        redis = get_redis_client()
+        if redis:
+            await redis.setex(f"oauth:state:{state}", _STATE_TTL, f"{provider}:{nonce}")
+
+
+async def _consume_state(state: str, provider: str) -> Optional[str]:
+    """校验并消费 state，返回绑定的 nonce；无效/过期返回 None。
+
+    优先 Redis，Redis 不可用时回退内存降级存储。
+    """
+    valid = False
+    nonce: Optional[str] = None
+
+    if is_redis_available():
+        redis = get_redis_client()
+        if redis:
+            saved = await redis.get(f"oauth:state:{state}")
+            if saved is not None:
+                saved_text = saved.decode() if isinstance(saved, bytes) else saved
+                saved_provider, _, saved_nonce = saved_text.partition(":")
+                if saved_provider == provider:
+                    valid = True
+                    nonce = saved_nonce or None
+                await redis.delete(f"oauth:state:{state}")
+
+    async with _auth_state_lock:
+        _prune_state()
+        entry = _auth_state.pop(state, None)
+        if entry is not None:
+            saved_provider, saved_nonce, exp = entry
+            if exp > time.time() and saved_provider == provider:
+                if not valid:
+                    valid = True
+                    nonce = saved_nonce
+                elif nonce is None:
+                    nonce = saved_nonce
+
+    return nonce if valid else None
+
+
+def _extract_id_token_nonce(id_token: str) -> Optional[str]:
+    """解码 id_token (JWT) payload 并返回 nonce claim。
+
+    仅用于与本地保存的 nonce 比对（回放/绑定校验），不做签名校验。
+    """
+    try:
+        parts = id_token.split(".")
+        if len(parts) < 2:
+            return None
+        payload = parts[1]
+        payload += "=" * (-len(payload) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", errors="ignore"))
+        return decoded.get("nonce")
+    except Exception:
+        return None
+
 
 # ============================================================
 #  Provider 配置
@@ -87,14 +170,12 @@ async def oauth_login(provider: str):
             detail=f"OAuth2 {provider} not configured. Set OAUTH_{provider.upper()}_CLIENT_ID."
         )
 
-    # 生成 state 防 CSRF
+    # 生成 state (CSRF) + nonce (OIDC 绑定/重放防护)
     state = uuid.uuid4().hex[:16]
+    nonce = secrets.token_urlsafe(16)
 
-    # 存入 Redis (5min 过期)
-    if is_redis_available():
-        redis = get_redis_client()
-        if redis:
-            await redis.setex(f"oauth:state:{state}", 300, provider)
+    # 存入 Redis (5min 过期)；Redis 不可用时使用内存降级存储
+    await _store_state(state, provider, nonce)
 
     # 构造授权 URL
     redirect_uri = f"{settings.OAUTH_REDIRECT_BASE}/{provider}/callback"
@@ -106,6 +187,9 @@ async def oauth_login(provider: str):
         f"&state={state}"
         f"&response_type=code"
     )
+    # OIDC provider (Google) 支持 nonce 参数，在 id_token 中回传校验
+    if provider == "google":
+        auth_url += f"&nonce={nonce}"
 
     logger.info("OAuth2 login redirect: provider=%s, state=%s", provider, state)
     return RedirectResponse(url=auth_url)
@@ -120,6 +204,7 @@ async def oauth_callback(
     provider: str,
     code: str,
     state: str,
+    request: Request,
     db: AsyncSession = Depends(get_db_dep),
 ):
     """三方登录回调
@@ -136,14 +221,10 @@ async def oauth_callback(
     if not config["client_id"]:
         raise HTTPException(status_code=400, detail=f"OAuth2 {provider} not configured")
 
-    # 1. 校验 state
-    if is_redis_available():
-        redis = get_redis_client()
-        if redis:
-            saved_provider = await redis.get(f"oauth:state:{state}")
-            if not saved_provider:
-                raise HTTPException(status_code=400, detail="Invalid or expired state")
-            await redis.delete(f"oauth:state:{state}")
+    # 1. 校验 state (CSRF 防护) 并取回绑定的 nonce
+    nonce = await _consume_state(state, provider)
+    if nonce is None:
+        raise HTTPException(status_code=400, detail="Invalid or expired state")
 
     # 2. 换取 access_token
     redirect_uri = f"{settings.OAUTH_REDIRECT_BASE}/{provider}/callback"
@@ -171,6 +252,12 @@ async def oauth_callback(
         oauth_access_token = token_json.get("access_token")
         if not oauth_access_token:
             raise HTTPException(status_code=400, detail="No access_token in response")
+
+        # OIDC nonce 校验: Google 在 id_token 中回传 nonce
+        if provider == "google":
+            id_token = token_json.get("id_token")
+            if id_token and _extract_id_token_nonce(id_token) != nonce:
+                raise HTTPException(status_code=400, detail="Invalid OIDC nonce")
 
         # 3. 获取用户信息
         user_resp = await client.get(
@@ -223,14 +310,16 @@ async def oauth_callback(
     else:
         logger.info("OAuth2 user login: provider=%s, user_id=%d", provider, user.id)
 
-    # 6. 生成双 Token
-    access_token = create_access_token(
-        data={"sub": str(user.id), "username": user.username, "roles": []}
-    )
-    refresh_token = await create_refresh_token(
-        db=db,
-        user_id=user.id,
-    )
+    # 6. 确保默认角色 (幂等) 并读取角色
+    await _assign_default_role(db, user, "editor")
+    await db.refresh(user)
+    roles = _get_user_roles(user)
+
+    access_token = create_access_token(user.id, user.username, roles)
+    refresh_token = create_refresh_token(user.id)
+
+    # Refresh Token 落库
+    await _save_refresh_token(db, user.id, refresh_token, request)
 
     # 7. 返回 Token (重定向到前端, 通过 query param 传递)
     frontend_url = settings.cors_origin_list[0] if settings.cors_origin_list else "http://localhost:3000"

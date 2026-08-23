@@ -18,6 +18,7 @@ class KnowledgeBase(Base):
     name = Column(String(200), nullable=False, index=True)
     description = Column(Text, nullable=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id", ondelete="SET NULL"), nullable=True, index=True)
     embedding_model = Column(String(100), default="default")
     chunk_size = Column(Integer, default=500)
     chunk_overlap = Column(Integer, default=50)
@@ -29,6 +30,7 @@ class KnowledgeBase(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     owner = relationship("User", back_populates="knowledge_bases")
+    tenant = relationship("Tenant")
     documents = relationship("Document", back_populates="knowledge_base", lazy="dynamic")
     conversations = relationship("Conversation", back_populates="knowledge_base", lazy="dynamic")
 

@@ -177,7 +177,8 @@ jobs:
           # ============================================================
           pip install pytest-cov pytest-asyncio httpx anyio psycopg2-binary \
                       factory_boy Faker \
-                      schemathesis hypothesis pytest-subtests
+                      schemathesis hypothesis pytest-subtests \
+                      allure-pytest
 
       - name: Wait for PostgreSQL
         run: |
@@ -222,6 +223,24 @@ jobs:
             backend/reports/test-results.xml
             backend/reports/coverage.xml
             backend/htmlcov/
+            backend/reports/allure-results/
+          retention-days: 14
+
+      # ============================================================
+      #  PHASE7-P1 · Allure Report 生成（可选）
+      #  如果想 CI 跑完直接出 HTML 报告，安装 Java + allure-cli：
+      #    sudo apt-get install -y default-jre
+      #    npm install -g allure-commandline
+      #    allure generate backend/reports/allure-results -o backend/reports/allure-report --clean
+      #  本项目默认只上传 allure-results/ 原始 JSON，让用户本地用
+      #  allure open reports/allure-results 自己生成（避免 CI 装 Java 慢）
+      # ============================================================
+      - name: Upload allure raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-results
+          path: backend/reports/allure-results/
           retention-days: 14
 
       # ============================================================

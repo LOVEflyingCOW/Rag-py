@@ -63,6 +63,87 @@ def mock_llm_provider(monkeypatch):
 
 
 # ============================================================
+#  PHASE7-P1 · Allure 报告集成（通用化）
+#  - allure-pytest 装了之后，pytest.ini --alluredir 自动收集原始数据
+#  - 这里提供 2 个通用 fixture 给所有项目用：
+#    1) allure_steps: 上下文管理器，把一段逻辑包装成 Allure step（带耗时）
+#    2) allure_attach_json: 把 dict/list 以 JSON 形式附加到报告（看请求/响应体）
+#  设计原则：allure 没装时降级成 no-op，保证新项目即使不装 allure 也能跑
+# ============================================================
+try:
+    import allure  # type: ignore
+    _HAS_ALLURE = True
+except ImportError:  # pragma: no cover - 没装 allure 时走这条
+    _HAS_ALLURE = False
+
+
+class _NoOpStep:
+    """allure 没装时的降级 step（什么也不做，但接口和 allure.step 一致）"""
+
+    def __init__(self, title: str):
+        self.title = title
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False  # 不吞异常
+
+
+@pytest.fixture(scope="function")
+def allure_steps():
+    """通用 fixture：把一段逻辑标成 Allure step。
+
+    用法::
+
+        def test_login(api_client, allure_steps):
+            with allure_steps("register user"):
+                r = await api_client.post("/auth/register", ...)
+                assert r.status_code == 200
+            with allure_steps("login"):
+                r = await api_client.post("/auth/login", ...)
+                assert r.status_code == 200
+            with allure_steps("access /me with token"):
+                ...
+
+    没装 allure-pytest 时自动降级成 no-op（不影响测试逻辑）。
+    """
+    if not _HAS_ALLURE:
+        return _NoOpStep
+    return allure.step
+
+
+@pytest.fixture(scope="function")
+def allure_attach_json():
+    """通用 fixture：把 dict/list/str 附加到 Allure 报告。
+
+    用法::
+
+        async def test_create_kb(api_client, allure_attach_json):
+            r = await api_client.post("/kb", json={"name": "x"})
+            allure_attach_json("response_body", r.json())
+
+    场景：失败用例报告里能看到「注册返回体」「创建 KB 的请求 body」，
+         比纯 pytest 堆栈更有用（尤其契约测试 / E2E）。
+    """
+    if not _HAS_ALLURE:
+        # 降级：什么也不做的函数
+        def _noop(name: str, data, **kw):
+            pass
+        return _noop
+
+    import json as _json
+    import allure as _allure
+
+    def _attach(name: str, data, attachment_type: str = "json"):
+        body = data if isinstance(data, str) else _json.dumps(data, ensure_ascii=False, indent=2, default=str)
+        # allure-python-commons 内置了 JSON 类型，我们用它确保报告里高亮显示
+        _allure.attach(body, name=name, attachment_type=_allure.attachment_type.JSON)
+
+    return _attach
+
+
+# ============================================================
 #  PHASE7 · pytest CLI 自定义扩展（通用化能力：所有项目都能用）
 #  - --smoke: 快速冒烟套件，只跑 unit + api，跳过 cov，≈30s 出结果
 # ============================================================
@@ -80,6 +161,18 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="Run SMOKE suite only: tests/unit + tests/api, disable coverage, skip phases/integration/load (fast, ~30s).",
+    )
+    # ============================================================
+    #  PHASE7-P1 · Golden Set Snapshot CLI 选项
+    #  用法:
+    #    pytest tests/golden/ --update-golden-snapshots
+    #    → 强制重新生成 snapshot 基线（不跑对比断言）
+    # ============================================================
+    parser.addoption(
+        "--update-golden-snapshots",
+        action="store_true",
+        default=False,
+        help="Golden Set: 强制重新生成 snapshot 基线（不跑对比断言）",
     )
 
 

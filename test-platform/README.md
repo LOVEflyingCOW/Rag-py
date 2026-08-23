@@ -75,7 +75,7 @@
 
 | 用例 | 参数 | 断言 | 解决的平台问题 |
 |---|---|---|---|
-| test_concurrent_liveness | n=20 / 50 并发访问 `/healthz/live` | 90%+ 请求返回 200 | 验证 ASGITransport + 中间件不会死锁 |
+| test_concurrent_liveness | n=20 / 50 并发访问 `/health/liveness` | 90%+ 请求返回 200 | 验证 ASGITransport + 中间件不会死锁 |
 | test_concurrent_dup_username_register | 30 个 goroutine（asyncio gather）同时注册**同一个用户名** | **exactly 1 条成功 (200)**，其余 29 条全 409 Conflict；任何结果不准出现 500 | 直接验证数据库 UNIQUE 约束 + SQLite 事务隔离是否生效，这在真 RDS 并发注册场景是 100% 会遇到的 Bug |
 
 ---

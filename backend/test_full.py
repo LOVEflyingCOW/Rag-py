@@ -229,7 +229,7 @@ if _db is not None:
                 file_path="/tmp/faq.txt",
                 description="常见问题文档",
                 mime_type="text/plain",
-                size_bytes=256,
+                file_size=256,
             )
             _db.add(doc)
             _db.commit()

@@ -387,11 +387,13 @@ class TestOAuth2:
                     mock_client.get = AsyncMock(return_value=None)
                     mock_redis.return_value = mock_client
 
+                    mock_request = MagicMock()
                     with pytest.raises(HTTPException) as exc_info:
                         await oauth_callback(
                             provider="github",
                             code="fake_code",
                             state="invalid_state",
+                            request=mock_request,
                             db=mock_db,
                         )
                     assert exc_info.value.status_code == 400
@@ -406,8 +408,15 @@ class TestOAuth2:
         from fastapi import HTTPException
 
         mock_db = MagicMock()
+        mock_request = MagicMock()
         with pytest.raises(HTTPException) as exc_info:
-            await oauth_callback("twitter", "code", "state", mock_db)
+            await oauth_callback(
+                provider="twitter",
+                code="code",
+                state="state",
+                request=mock_request,
+                db=mock_db,
+            )
         assert exc_info.value.status_code == 400
 
 

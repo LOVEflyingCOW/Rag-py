@@ -33,6 +33,7 @@ from typing import AsyncGenerator
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from conftest_plugins import import_attr
 
@@ -143,6 +144,7 @@ def register_fixtures(registry, cfg: dict) -> None:
         engine = create_async_engine(
             TEST_SQLITE_URL, echo=False,
             connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
         )
         # 先把 DB 模块「洗」成干净状态 + 确保 entities 注册到当前 Base
         _reinit_database_module(TEST_SQLITE_URL)

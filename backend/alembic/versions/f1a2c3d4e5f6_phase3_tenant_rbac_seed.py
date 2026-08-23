@@ -1,4 +1,4 @@
-"""phase3 ext: tenant tables + RBAC seed data
+"""phase3 ext: RBAC seed data
 
 Revision ID: f1a2c3d4e5f6
 Revises: d83ae09cb032
@@ -68,88 +68,51 @@ ROLE_PERMISSIONS = {
 
 
 def upgrade() -> None:
-    # ---- 1. tenants 表 ----
-    op.create_table(
-        'tenants',
-        sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
-        sa.Column('name', sa.String(length=100), nullable=False),
-        sa.Column('plan', sa.String(length=50), server_default='free', nullable=True),
-        sa.Column('is_active', sa.Boolean(), server_default=sa.text('1'), nullable=True),
-        sa.Column('max_knowledge_bases', sa.Integer(), nullable=True),
-        sa.Column('max_documents_per_kb', sa.Integer(), nullable=True),
-        sa.Column('max_storage_mb', sa.Integer(), nullable=True),
-        sa.Column('max_requests_per_minute', sa.Integer(), nullable=True),
-        sa.Column('created_at', sa.DateTime(), server_default=sa.text('(CURRENT_TIMESTAMP)'), nullable=True),
-        sa.Column('updated_at', sa.DateTime(), nullable=True),
-        sa.PrimaryKeyConstraint('id')
-    )
-    op.create_index(op.f('ix_tenants_created_at'), 'tenants', ['created_at'], unique=False)
-    op.create_index(op.f('ix_tenants_is_active'), 'tenants', ['is_active'], unique=False)
-    op.create_index(op.f('ix_tenants_name'), 'tenants', ['name'], unique=True)
-    op.create_index(op.f('ix_tenants_plan'), 'tenants', ['plan'], unique=False)
-
-    # ---- 2. users.tenant_id 外键 ----
-    with op.batch_alter_table('users', schema=None) as batch_op:
-        batch_op.add_column(sa.Column('tenant_id', sa.Integer(), nullable=True))
-        batch_op.create_foreign_key(
-            'fk_users_tenant_id_tenants',
-            'tenants', ['tenant_id'], ['id'],
-            ondelete='SET NULL'
-        )
-        batch_op.create_index(op.f('ix_users_tenant_id'), ['tenant_id'], unique=False)
-
-    # ---- 3. 种子数据 — 角色 ----
     conn = op.get_bind()
+
+    # ---- 1. 角色（幂等，跨 PG / SQLite，且兼容 offline --sql）----
     for role_name in DEFAULT_ROLES:
         conn.execute(
-            sa.text("INSERT OR IGNORE INTO roles (name, description) VALUES (:n, :d)"),
-            {"n": role_name, "d": _role_desc(role_name)}
+            sa.text(
+                "INSERT INTO roles (name, description) "
+                "SELECT :name, :desc "
+                "WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name = :name)"
+            ),
+            {"name": role_name, "desc": _role_desc(role_name)},
         )
 
-    # ---- 4. 种子数据 — 权限 ----
+    # ---- 2. 权限 ----
     for (res, act, desc) in DEFAULT_PERMISSIONS:
         conn.execute(
-            sa.text("INSERT OR IGNORE INTO permissions (resource, action, description) VALUES (:r, :a, :d)"),
-            {"r": res, "a": act, "d": desc}
+            sa.text(
+                "INSERT INTO permissions (resource, action, description) "
+                "SELECT :r, :a, :d "
+                "WHERE NOT EXISTS (SELECT 1 FROM permissions WHERE resource = :r AND action = :a)"
+            ),
+            {"r": res, "a": act, "d": desc},
         )
 
-    # ---- 5. 种子数据 — 角色 <-> 权限 关联 ----
+    # ---- 3. 角色 <-> 权限 关联 ----
     for role_name, perms in ROLE_PERMISSIONS.items():
-        role_row = conn.execute(
-            sa.text("SELECT id FROM roles WHERE name = :n"), {"n": role_name}
-        ).fetchone()
-        if role_row is None:
-            continue
-        role_id = role_row[0] if isinstance(role_row, (list, tuple)) else role_row.id
         for (res, act) in perms:
-            perm_row = conn.execute(
-                sa.text("SELECT id FROM permissions WHERE resource = :r AND action = :a"),
-                {"r": res, "a": act}
-            ).fetchone()
-            if perm_row is None:
-                continue
-            perm_id = perm_row[0] if isinstance(perm_row, (list, tuple)) else perm_row.id
             conn.execute(
-                sa.text("INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (:rid, :pid)"),
-                {"rid": role_id, "pid": perm_id}
+                sa.text(
+                    "INSERT INTO role_permissions (role_id, permission_id) "
+                    "SELECT r.id, p.id "
+                    "FROM roles r, permissions p "
+                    "WHERE r.name = :role AND p.resource = :res AND p.action = :act "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM role_permissions rp "
+                    "  WHERE rp.role_id = r.id AND rp.permission_id = p.id"
+                    ")"
+                ),
+                {"role": role_name, "res": res, "act": act},
             )
 
 
 def downgrade() -> None:
-    # 1. users.tenant_id
-    with op.batch_alter_table('users', schema=None) as batch_op:
-        batch_op.drop_index(op.f('ix_users_tenant_id'))
-        batch_op.drop_constraint('fk_users_tenant_id_tenants', type_='foreignkey')
-        batch_op.drop_column('tenant_id')
-
-    # 2. tenants
-    op.drop_index(op.f('ix_tenants_plan'), table_name='tenants')
-    op.drop_index(op.f('ix_tenants_name'), table_name='tenants')
-    op.drop_index(op.f('ix_tenants_is_active'), table_name='tenants')
-    op.drop_index(op.f('ix_tenants_created_at'), table_name='tenants')
-    op.drop_table('tenants')
-
-    # 3. 种子数据不回滚（数据层面）
+    # 种子数据不回滚（数据层面）
+    pass
 
 
 def _role_desc(name: str) -> str:

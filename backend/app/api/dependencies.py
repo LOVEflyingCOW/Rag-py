@@ -84,24 +84,47 @@ async def _extract_from_credentials(
 
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: AsyncSession = Depends(get_db_dep),
 ) -> CurrentUser:
-    """必须登录 — JWT-only 模式 (不查数据库, 高并发友好)
+    """必须登录 — 解析 JWT 并校验账户实时状态。
 
-    绝大多数业务接口应使用此依赖, 避免每请求查询 users 表.
+    H3 修复：原来只看 JWT，导致用户被停用/删除后，access token 到期前仍可通过接口。
+    现在每次都会校验 users.is_active，账户被停用或删除立即返回 401。
     """
-    return await _extract_from_credentials(credentials)
+    current_user = await _extract_from_credentials(credentials)
+
+    result = await db.execute(select(User).where(User.id == current_user.user_id))
+    user = result.scalars().first()
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="用户不存在或账户已停用",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    current_user.is_active = bool(user.is_active)
+    return current_user
 
 
 async def get_current_user_optional(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: AsyncSession = Depends(get_db_dep),
 ) -> Optional[CurrentUser]:
-    """可选登录 — JWT-only 模式, 未登录时返回 None"""
+    """可选登录 — 未登录或账户失效时返回 None。"""
     if credentials is None or not credentials.scheme.lower() == "bearer":
         return None
     try:
-        return await _extract_from_credentials(credentials)
+        token_user = await _extract_from_credentials(credentials)
     except HTTPException:
         return None
+
+    result = await db.execute(select(User).where(User.id == token_user.user_id))
+    user = result.scalars().first()
+    if user is None or not user.is_active:
+        return None
+
+    token_user.is_active = bool(user.is_active)
+    return token_user
 
 
 async def get_current_user_from_db(

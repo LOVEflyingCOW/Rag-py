@@ -14,15 +14,23 @@ from __future__ import annotations
 """
 
 from typing import Optional, Dict, Any
+import base64
+import hashlib
+import hmac
 import json
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from pydantic import BaseModel, Field
-from sqlalchemy import select, delete, func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_db_dep, get_current_user_optional, CurrentUser
+from app.api.dependencies import (
+    get_db_dep,
+    get_current_user,
+    get_current_user_optional,
+    CurrentUser,
+)
 from app.processors.llm.llm_service import ChatMessage
 from app.services.integration_service import (
     IntegrationService,
@@ -32,9 +40,11 @@ from app.services.integration_service import (
     CHANNEL_SHOPIFY,
     VALID_CHANNELS,
 )
-from app.services.chat_service import RAGPipeline
+from app.core.config import settings
+from app.services.chat_service import RAGPipeline, RetrievedChunk
 from app.services.agent_service import AgentService
-from app.processors import EmbeddingService, VectorStoreManager
+from app.services.retrieval_service import RetrievalService
+from app.services.access import kb_readable, requires_kb_owner_or_admin
 
 router = APIRouter(prefix="/integration", tags=["Integration"])
 
@@ -66,6 +76,7 @@ async def generic_chat(
     payload: GenericChatRequest,
     request: Request,
     db: AsyncSession = Depends(get_db_dep),
+    user: Optional[CurrentUser] = Depends(get_current_user_optional),
     x_forwarded_for: Optional[str] = Header(default=None),
 ):
     """通用 HTTP 客服聊天接口 —— 推荐给 Shopify App Proxy 或自家前端直接调用
@@ -80,12 +91,15 @@ async def generic_chat(
     if not payload.query or not payload.query.strip():
         raise HTTPException(status_code=400, detail="query 不能为空")
 
-    # A) 校验 kb_id 是否存在
+    # A) 统一走 access.kb_readable 校验（含租户隔离）
     from app.models.entities.knowledge_base import KnowledgeBase
-    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
-    kb = result.scalars().first()
+    user_id = user.user_id if user else None
+    kb = await kb_readable(db, kb_id, user_id)
     if kb is None:
-        raise HTTPException(status_code=404, detail=f"知识库 #{kb_id} 不存在")
+        result = await db.execute(select(KnowledgeBase.id).where(KnowledgeBase.id == kb_id))
+        if result.scalar() is None:
+            raise HTTPException(status_code=404, detail=f"知识库 #{kb_id} 不存在")
+        raise HTTPException(status_code=403, detail="无权访问该知识库")
 
     # B) 调用 RAG Pipeline 或 Agent
     try:
@@ -113,30 +127,16 @@ async def generic_chat(
             ]
             sources: list = []
         else:
-            # 普通 RAG Pipeline（单次检索+生成）
-            import tempfile as _tf
-            _tmp_dir = _tf.mkdtemp(prefix="rag_integration_")
-            rag = RAGPipeline(
-                embedding=EmbeddingService(),
-                vector_manager=VectorStoreManager(_tmp_dir),
-            )
-            history_msgs = [
-                ChatMessage(role=h.get("role", "user"), content=h.get("content", ""))
-                for h in (payload.history or [])
-                if isinstance(h, dict) and h.get("role") in {"user", "assistant", "system"}
-            ]
-            rag_result = await rag.answer(
-                knowledge_base_id=kb_id,
+            # 普通 RAG：走与主流程一致的 DB 检索服务，避免空临时向量库
+            answer_text, sources = await _retrieve_and_generate(
+                db=db,
+                kb_id=kb_id,
                 query_text=payload.query,
-                history=history_msgs,
+                history=payload.history,
                 top_k=5,
                 min_score=0.2,
             )
-            if not rag_result.success:
-                raise RuntimeError(rag_result.error or "RAG 回答失败")
-            answer_text = rag_result.llm_answer
             steps_for_output = []
-            sources = [c.to_dict() for c in (rag_result.retrieved_chunks or [])]
     except HTTPException:
         raise
     except Exception as exc:
@@ -209,7 +209,37 @@ async def webhook_entry(
     except Exception:
         payload = {}
 
-    # C) 根据渠道选择解析器
+    # C) Shopify Webhook 强制验签（配置了 SHOPIFY_WEBHOOK_SECRET 时）
+    if (channel_from_token == CHANNEL_SHOPIFY or x_shopify_topic) and settings.SHOPIFY_WEBHOOK_SECRET:
+        if not x_shopify_hmac_sha256 or not _verify_shopify_hmac(raw_body, x_shopify_hmac_sha256):
+            raise HTTPException(status_code=401, detail="Shopify HMAC 校验失败")
+
+    # C2) Shopify 订单/产品同步 —— 入库为可检索内容（不进入 RAG 对话流程）
+    topic = (x_shopify_topic or "").strip()
+    sync_kind = IntegrationService.detect_shopify_sync_topic(topic)
+    if sync_kind:
+        from app.services.document_service import DocumentService
+        if sync_kind == "order":
+            text = IntegrationService.normalize_shopify_order(payload)
+        else:
+            text = IntegrationService.normalize_shopify_product(payload)
+        if not text or len(text.strip()) < 10:
+            return {"ok": False, "ingested": False, "topic": topic, "_debug": "无法从订单/产品负载生成文本"}
+        filename = IntegrationService.build_sync_filename(sync_kind, payload)
+        doc = await DocumentService(db).ingest_text(kb_id, filename, text, description=topic)
+        if doc is None:
+            return {"ok": False, "ingested": False, "topic": topic, "_debug": "目标知识库不存在或文本过短"}
+        return {
+            "ok": True,
+            "ingested": True,
+            "mode": "sync",
+            "topic": topic,
+            "kind": sync_kind,
+            "document_id": doc.id,
+            "filename": filename,
+        }
+
+    # D) 根据渠道选择解析器
     integration = IntegrationService(db)
     if channel_from_token == CHANNEL_SHOPIFY or x_shopify_topic:
         msg = integration.parse_shopify_webhook(payload, headers_dict, kb_id)
@@ -221,24 +251,17 @@ async def webhook_entry(
     if msg is None:
         return {"ok": False, "answer": "", "_debug": "无法从请求体中提取客户消息"}
 
-    # D) 调用 RAG（走 RAGPipeline）
+    # E) 调用 RAG（走与主流程一致的 DB 检索服务）
     start = time.perf_counter()
     try:
-        import tempfile as _tf2
-        _tmp_dir = _tf2.mkdtemp(prefix="rag_webhook_")
-        rag = RAGPipeline(
-            embedding=EmbeddingService(),
-            vector_manager=VectorStoreManager(_tmp_dir),
-        )
-        result = await rag.answer(
-            knowledge_base_id=kb_id,
+        answer_text, sources = await _retrieve_and_generate(
+            db=db,
+            kb_id=kb_id,
             query_text=msg.query_text,
-            history=[],
+            history=None,
             top_k=5,
             min_score=0.2,
         )
-        answer_text = result.llm_answer if result.success else "抱歉，我暂时无法回答这个问题。"
-        sources = [c.to_dict() for c in (result.retrieved_chunks or [])]
     except Exception as exc:
         _get_logger().error("Webhook RAG 异常: %s", exc, exc_info=True)
         answer_text = "系统处理中出现临时问题，请稍后再试。"
@@ -265,20 +288,20 @@ async def generate_webhook_token_endpoint(
     kb_id: int,
     channel: str = "generic_http",
     db: AsyncSession = Depends(get_db_dep),
-    user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    user: CurrentUser = Depends(get_current_user),
 ):
-    """生成 Webhook 访问 Token（可选校验用户是否有该知识库权限）"""
+    """生成 Webhook 访问 Token（要求登录，且为知识库 owner 或管理员）"""
     if channel not in VALID_CHANNELS:
         raise HTTPException(status_code=400, detail=f"channel 必须是 {sorted(VALID_CHANNELS)} 之一")
     from app.models.entities.knowledge_base import KnowledgeBase
-    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
-    kb = result.scalars().first()
-    if kb is None:
+    result = await db.execute(select(KnowledgeBase.id).where(KnowledgeBase.id == kb_id))
+    if result.scalar() is None:
         raise HTTPException(status_code=404, detail="知识库不存在")
-    # 可选的权限校验（如果 user 存在且非管理员，检查是否 owner）
-    if user and not user.is_admin:
-        if kb.user_id != user.user_id:
-            raise HTTPException(status_code=403, detail="无权为该知识库生成 token")
+    kb = await requires_kb_owner_or_admin(
+        db, kb_id, user_id=user.user_id, is_admin=user.is_admin
+    )
+    if kb is None:
+        raise HTTPException(status_code=403, detail="无权为该知识库生成 token")
     token = IntegrationService.generate_webhook_token(channel, kb_id)
     return {
         "ok": True,
@@ -316,3 +339,76 @@ async def integration_root():
 def _get_logger():
     from app.core.logging import logger
     return logger
+
+
+def _build_history_messages(history: Optional[list]) -> list:
+    if not history:
+        return []
+    return [
+        ChatMessage(role=h.get("role", "user"), content=h.get("content", ""))
+        for h in history
+        if isinstance(h, dict) and h.get("role") in {"user", "assistant", "system"}
+    ]
+
+
+async def _retrieve_and_generate(
+    db: AsyncSession,
+    kb_id: int,
+    query_text: str,
+    history: Optional[list] = None,
+    top_k: int = 5,
+    min_score: float = 0.2,
+) -> tuple[str, list]:
+    """使用与主流程一致的 DB 检索服务 (PostgreSQL/FAISS) 检索并生成回答。"""
+    reject_text = "很抱歉，在知识库中未能检索到足够的相关信息来回答您的问题。"
+    retrieval = RetrievalService(db)
+    rag = RAGPipeline()
+
+    try:
+        hits = await retrieval.search(
+            kb_id=kb_id,
+            query_text=query_text,
+            user_id=None,
+            top_k=top_k,
+            min_score=min_score,
+            enable_rerank=True,
+        )
+    except Exception as exc:
+        _get_logger().error("Integration 检索异常: %s", exc, exc_info=True)
+        hits = []
+
+    hits = [h for h in hits if h.final_score >= min_score]
+    max_score = max((h.final_score for h in hits), default=0.0)
+    if not hits or max_score < settings.RAG_MIN_SCORE:
+        return reject_text, []
+
+    chunks = [
+        RetrievedChunk(
+            chunk_id=h.chunk_id,
+            content=h.content,
+            score=float(h.final_score),
+            document_id=h.document_id,
+            document_filename=h.document_filename,
+        )
+        for h in hits
+    ]
+    ctx = rag.build_context(chunks)
+    messages = rag.build_messages(query_text, ctx, history=_build_history_messages(history))
+    llm_result = rag.llm.chat(messages)
+
+    sources = [c.to_dict() for c in chunks]
+    if llm_result.success and llm_result.content and llm_result.content.strip():
+        return llm_result.content, sources
+    return reject_text, sources
+
+
+def _verify_shopify_hmac(raw_body: bytes, hmac_header: str) -> bool:
+    secret = (settings.SHOPIFY_WEBHOOK_SECRET or "").strip()
+    if not secret:
+        return False
+    try:
+        digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).digest()
+        expected = base64.b64encode(digest).decode("utf-8")
+        return hmac.compare_digest(expected, hmac_header)
+    except Exception:
+        return False

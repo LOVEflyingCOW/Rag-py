@@ -56,9 +56,10 @@ class TestRAGPipelineLogic:
         # RAGPipeline.__init__ 会 new EmbeddingService() 和 VectorStoreManager(), 这里只 patch 它们的副作用
         from app.processors.llm.llm_service import LLMService, MockLLMProvider
         svc = RAGPipeline.__new__(RAGPipeline)
+        # TD-1 修复后：provider_name 是属性访问（@property / 类属性），不再用 lambda 方法
         svc.llm = type(
             "_FakeLLM", (),
-            {"provider_name": lambda *a, **kw: "mock"}
+            {"provider_name": "mock"}
         )()
         return svc
 

@@ -24,20 +24,19 @@ class TestChatProviderAndRoot:
 
 class TestChatMessage:
     async def test_empty_payload_422(self, api_client, test_user):
-        """ChatRequest 至少需要 knowledge_base_id + query_text"""
+        """ChatRequest 至少需要 knowledge_base_id + message"""
         r = await api_client.post("/api/v1/chat/message", json={},
                                   headers={**test_user.auth_headers,
                                            "Content-Type": "application/json"})
         assert r.status_code == 422, r.status_code
 
     async def test_chat_message_without_kb_refuses(self, api_client, test_user):
-        """kb_id=0 或查不到时返回 "没有可用知识库" 类提示 (由 RAG L1 拒绝分支)"""
-        r = await api_client.post("/api/chat/message", json={
+        """不存在的库 (无权限) → 403 无权访问该知识库"""
+        r = await api_client.post("/api/v1/chat/message", json={
             "knowledge_base_id": 999999,
-            "query_text": "不存在的库",
+            "message": "不存在的库",
         }, headers=test_user.auth_headers)
-        # 可能 200 + success=false(业务拒绝) 或 200 + data.answer 直接说没检索到
-        assert r.status_code in (200, 400, 404), r.text
+        assert r.status_code == 403, r.text
 
 
 class TestChatSearchOnly:

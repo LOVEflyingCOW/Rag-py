@@ -21,8 +21,8 @@ else:
     except ImportError:
         VectorType = JSON
     
-    from sqlalchemy.dialects.postgresql import TSVector
-    TSVectorType = TSVector()
+    from sqlalchemy.dialects.postgresql import TSVECTOR
+    TSVectorType = TSVECTOR()
 
 
 class Document(Base):
@@ -37,7 +37,6 @@ class Document(Base):
     file_type = Column(String(50))
     mime_type = Column(String(100))
     file_size = Column(Integer, default=0)
-    size_bytes = Column(Integer, default=0)
     description = Column(Text, nullable=True)
     content_text = Column(Text, nullable=True)
     status = Column(String(50), default="pending")

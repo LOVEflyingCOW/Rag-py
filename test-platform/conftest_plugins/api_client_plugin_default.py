@@ -39,19 +39,21 @@ def register_fixtures(registry, cfg: dict) -> None:
                 monkeypatch.setattr(settings, k, v)
 
         # 1b) Mock Celery 审计任务 no-op，避免 delay() 连真 Redis hang 1~2min
+        #     audit 中间件在 dispatch 内 `from app.tasks.audit_tasks import write_audit_log`
+        #     并调用 `.delay()`。Celery 的 @task 返回的是代理对象，直接给代理对象的
+        #     `delay` 打 patch 不生效；必须把模块级符号 `write_audit_log` 整体替换成 no-op，
+        #     这样 `from ... import` 才会拿到我们替换后的对象。
         try:
             at_mod = __import__(audit_tasks_module, fromlist=["*"])
-            task_obj = getattr(at_mod, audit_task_name, None)
-            if task_obj is not None:
-                class _NoOp:
-                    @staticmethod
-                    def delay(*a, **kw):
-                        return None
-                    @staticmethod
-                    def apply_async(*a, **kw):
-                        return None
-                monkeypatch.setattr(task_obj, "delay", _NoOp.delay, raising=False)
-                monkeypatch.setattr(task_obj, "apply_async", _NoOp.apply_async, raising=False)
+
+            class _NoOpTask:
+                def delay(self, *a, **kw):
+                    return None
+
+                def apply_async(self, *a, **kw):
+                    return None
+
+            monkeypatch.setattr(at_mod, audit_task_name, _NoOpTask(), raising=False)
         except Exception:
             pass
 

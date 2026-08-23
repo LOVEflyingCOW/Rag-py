@@ -648,7 +648,19 @@ class LLMService:
     def chat_stream(self, messages: List[ChatMessage], **kwargs) -> Iterator[ChatResult]:
         return self.provider.chat_stream(messages, **kwargs)
 
+    @property
     def provider_name(self) -> str:
+        """TD-1 修复：原为方法 `provider_name(self)`，与 BaseLLMProvider 的类属性
+        `provider_name` 不一致 → RAGPipeline 里既要 `llm.provider_name()` 又要
+        `provider.provider_name`，导致 MockLLMProvider 直接赋给 pipeline.llm 会报
+        `TypeError: 'str' object is not callable`，需要 _MockLLMServiceWrapper 适配层。
+
+        改成 @property 后：
+          - LLMService.provider_name       (属性访问，无括号)
+          - MockLLMProvider.provider_name  (类属性)
+          - HTTPLLMProvider.provider_name  (实例属性)
+        三者统一为「属性访问」，可直接互换，不再需要 wrapper。
+        """
         return self.provider.provider_name
 
 

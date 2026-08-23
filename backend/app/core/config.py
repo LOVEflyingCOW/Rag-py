@@ -89,6 +89,10 @@ class Settings(BaseSettings):
     # ===== 文件存储 =====
     UPLOAD_DIR: str = "./data/uploads"
     VECTOR_STORE_DIR: str = "./data/vector_stores"
+    MAX_UPLOAD_SIZE: int = 20 * 1024 * 1024  # 单文件上传大小上限 (bytes)
+
+    # ===== 外部集成 / Webhook =====
+    SHOPIFY_WEBHOOK_SECRET: str = ""
 
     # ===== CORS =====
     CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
@@ -132,7 +136,7 @@ class Settings(BaseSettings):
     def embedding_provider_name(self) -> str:
         if self.EMBEDDING_API_URL:
             return "remote"
-        return "mock"
+        return "local_numpy"
 
     @property
     def active_llm_name(self) -> str:

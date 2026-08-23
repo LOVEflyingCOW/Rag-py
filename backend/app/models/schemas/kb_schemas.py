@@ -3,13 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional, List
 
-# Pydantic v1/v2 兼容: 项目固定 Pydantic v1.10+
+# Pydantic v1/v2 兼容
 from pydantic import BaseModel, Field
-try:
-    from pydantic import ConfigDict  # v2+
-except ImportError:  # pragma: no cover - v1 fallback
-    def ConfigDict(**kwargs):  # type: ignore
-        return kwargs
+from app.models.schemas._compat import ORMBaseModel
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -33,7 +29,7 @@ class KnowledgeBaseUpdate(BaseModel):
     status: Optional[str] = Field(None)
 
 
-class KnowledgeBaseInfo(BaseModel):
+class KnowledgeBaseInfo(ORMBaseModel):
     """知识库信息响应"""
     id: int
     name: str
@@ -48,11 +44,6 @@ class KnowledgeBaseInfo(BaseModel):
     total_chunks: int
     created_at: datetime
     updated_at: Optional[datetime] = None
-
-    class Config:
-        orm_mode = True
-
-    model_config = ConfigDict(from_attributes=True)
 
 
 class KnowledgeBaseListResponse(BaseModel):

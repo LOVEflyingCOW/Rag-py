@@ -27,6 +27,8 @@ from app.core.security import (  # noqa: E402
     is_token_revoked,
     revoke_token_async,
     is_token_revoked_async,
+    is_weak_password,
+    contains_blocked_input,
 )
 from app.core.config import settings  # noqa: E402
 
@@ -131,9 +133,13 @@ class _FakeRedis:
 
 
 def _patch_redis(monkeypatch, fake):
+    # 当前 security 走「内存黑名单优先 + Redis 可选同步」。单测只需保证 Redis
+    # 处于不可用状态（强制走内存降级路径），不再依赖已删除的 _redis_sync 符号。
     try:
-        import app.core.security as sec
-        monkeypatch.setattr(sec, "_redis_sync", fake)
+        import app.core.redis as redis_mod
+        monkeypatch.setattr(redis_mod, "_redis_available", False)
+        monkeypatch.setattr(redis_mod, "_redis_client", None)
+        monkeypatch.setattr(redis_mod, "is_redis_available", lambda *a, **kw: False)
     except Exception:
         pass
 
@@ -150,18 +156,65 @@ def test_revoke_and_check(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_revoke_and_check_async(monkeypatch):
-    # 因为 security.async 版是走 redis_pool.get(...aget), 我们不用真 pool,
-    # 只验证 async 版本函数签名和路径无异常: 直接 monkey 同步版即可 (避免依赖 conftest)
+    # 当前 security 内存黑名单优先：revoke_token_async 先写内存再尽力同步 Redis。
+    # _patch_redis 让 Redis 不可用，因此 is_token_revoked_async 应直接从内存命中撤销标记。
     r = _FakeRedis()
     _patch_redis(monkeypatch, r)
     tok = create_refresh_token(user_id=5)
     await revoke_token_async(tok, ttl=60)
-    result = await is_token_revoked_async(tok)
-    # 撤销逻辑: 同步版已写 fake, 但 async 版走 async_pool, 没 patch 就保持 False;
-    # 这里只断言函数调用不抛异常, 保证 API 契约存在
-    assert result in (True, False)
+    assert await is_token_revoked_async(tok) is True
 
 
 def test_secret_key_has_default(monkeypatch):
     # 确保 settings 有默认 SECRET_KEY (不是 None)
     assert settings.SECRET_KEY and len(settings.SECRET_KEY) >= 10
+
+
+# ---- 弱口令黑名单 ----
+
+@pytest.mark.parametrize("pwd", [
+    "123456", "123456789", "password", "admin", "admin123", "root",
+    "qwerty", "iloveyou", "woaini", "abc123", "111111", "000000",
+])
+def test_common_password_is_weak(pwd):
+    assert is_weak_password(pwd) is True
+
+
+def test_all_digits_password_is_weak():
+    assert is_weak_password("987654321") is True
+
+
+def test_empty_and_blank_password_weak():
+    assert is_weak_password("") is True
+    assert is_weak_password("   ") is True
+
+
+def test_strong_password_not_weak():
+    assert is_weak_password("Str0ng!Pass-2024") is False
+
+
+# ---- 输入黑名单 ----
+
+@pytest.mark.parametrize("value", [
+    "<script>alert(1)</script>",
+    "javascript:alert(1)",
+    "<img src=x onerror=alert(1)>",
+    "<svg onload=alert(1)>",
+    "<iframe src=x>",
+    "expression(alert(1))",
+    "document.cookie",
+])
+def test_blocked_input_markers(value):
+    assert contains_blocked_input(value) is True
+
+
+def test_control_chars_blocked():
+    assert contains_blocked_input("hello\x00world") is True
+    assert contains_blocked_input("a\x1fb") is True
+
+
+def test_benign_input_not_blocked():
+    assert contains_blocked_input("正常的中文用户名123") is False
+    assert contains_blocked_input("user@example.com") is False
+    assert contains_blocked_input("") is False
+    assert contains_blocked_input(None) is False

@@ -33,6 +33,7 @@ from app.models.entities.knowledge_base import KnowledgeBase
 from app.processors.llm.llm_service import ChatMessage
 from app.services.retrieval_service import RetrievalService, RetrievedHit
 from app.services.chat_service import RAGPipeline
+from app.services.access import kb_readable
 from app.processors import get_llm_service
 
 
@@ -124,6 +125,9 @@ class GetDocTool(BaseTool):
         doc = result.scalars().first()
         if doc is None:
             return ToolResult(False, "", f"找不到 document_id={doc_id}")
+        kb = await kb_readable(self.db, doc.knowledge_base_id, context.get("user_id"))
+        if kb is None:
+            return ToolResult(False, "", "无权访问该文档")
         result = await self.db.execute(
             select(DocumentChunk).where(DocumentChunk.document_id == int(doc_id)).order_by(DocumentChunk.id)
         )

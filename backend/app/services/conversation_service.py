@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.models.entities.conversation import Conversation, ChatMessageRecord as Message
 from app.processors import ChatMessage as LlmChatMessage
+from app.services.access import kb_readable
 
 
 class ConversationService:
@@ -36,8 +37,16 @@ class ConversationService:
         user_id: int,
         title: str = "新对话",
         knowledge_base_id: Optional[int] = None,
-    ) -> Conversation:
-        """创建一个新的对话会话"""
+    ) -> Optional[Conversation]:
+        """创建一个新的对话会话
+
+        若指定了 knowledge_base_id，会先校验用户对该知识库的读取权限（含租户隔离）。
+        """
+        if knowledge_base_id is not None:
+            kb = await kb_readable(self.db, knowledge_base_id, user_id)
+            if kb is None:
+                return None
+
         # 超限清理：删除最旧的
         result = await self.db.execute(
             select(func.count()).select_from(Conversation).where(Conversation.user_id == user_id)
@@ -69,19 +78,17 @@ class ConversationService:
         return conv
 
     async def list_conversations(self, user_id: int) -> List[Dict[str, Any]]:
-        """列出用户的所有会话（按更新时间倒序）"""
-        result = await self.db.execute(
-            select(Conversation)
+        """列出用户的所有会话（按更新时间倒序），消息数一次性聚合查询"""
+        stmt = (
+            select(Conversation, func.count(Message.id).label("message_count"))
+            .outerjoin(Message, Message.conversation_id == Conversation.id)
             .where(Conversation.user_id == user_id)
+            .group_by(Conversation.id)
             .order_by(Conversation.updated_at.desc())
         )
-        convs = result.scalars().all()
+        result = await self.db.execute(stmt)
         out: List[Dict[str, Any]] = []
-        for c in convs:
-            cnt_result = await self.db.execute(
-                select(func.count()).select_from(Message).where(Message.conversation_id == c.id)
-            )
-            msg_count = cnt_result.scalar()
+        for c, msg_count in result.all():
             out.append({
                 "id": c.id,
                 "title": c.title,

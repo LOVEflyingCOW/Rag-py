@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 import uuid
+import warnings
 from datetime import datetime, timedelta
-from typing import Optional, Dict, Any, Set
+from typing import Optional, Dict, Any
 
 import jwt
 from argon2 import PasswordHasher, Type
@@ -55,6 +57,55 @@ def verify_password(password: str, hashed: str) -> bool:
 
 
 # ============================================================
+#  弱口令黑名单 + 输入黑名单
+# ============================================================
+
+_COMMON_PASSWORDS = frozenset({
+    "123456", "123456789", "12345678", "1234567", "1234567890",
+    "111111", "11111111", "123123", "000000", "112233", "654321",
+    "666666", "888888", "5201314", "100200", "abc123", "aaa123",
+    "password", "password1", "password123", "passw0rd", "passw0rd1",
+    "qwerty", "qwerty123", "1q2w3e4r", "1qaz2wsx", "zaq12wsx", "asd123",
+    "admin", "admin123", "administrator", "root", "toor", "test",
+    "test123", "guest", "letmein", "welcome", "monkey", "dragon",
+    "sunshine", "princess", "football", "master", "login", "secret",
+    "changeme", "default", "iloveyou", "woaini", "superman", "batman",
+    "trustno1", "qwe123", "123qwe", "aa123456", "a123456",
+})
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_BLOCKED_INPUT_MARKERS = (
+    "<script", "javascript:", "onerror=", "onclick=", "onload=",
+    "<img", "<svg", "<iframe", "expression(", "document.cookie",
+)
+
+
+def is_weak_password(password: str) -> bool:
+    """判断是否为常见/弱口令（黑名单 + 纯数字）。"""
+    if not password:
+        return True
+    p = password.strip()
+    if not p:
+        return True
+    if p.lower() in _COMMON_PASSWORDS:
+        return True
+    if p.isdigit():
+        return True
+    return False
+
+
+def contains_blocked_input(value: str) -> bool:
+    """输入黑名单检测：控制字符 + 常见 HTML/脚本注入标记。"""
+    if not value:
+        return False
+    if _CONTROL_CHARS_RE.search(value):
+        return True
+    lowered = value.lower()
+    return any(marker in lowered for marker in _BLOCKED_INPUT_MARKERS)
+
+
+# ============================================================
 #  Token 黑名单 (Redis SET + EXPIRE, 内存降级)
 # ============================================================
 #  Redis key: blacklist:{sha256(token)}
@@ -63,7 +114,8 @@ def verify_password(password: str, hashed: str) -> bool:
 # ============================================================
 
 # 内存降级黑名单 (Redis 不可用时使用)
-_blacklist: Set[str] = set()
+# value = 过期时间戳 (unix seconds)，随 token 剩余 TTL 自动清理
+_blacklist: Dict[str, float] = {}
 
 # Redis key 前缀
 _BLACKLIST_PREFIX = "blacklist:"
@@ -72,6 +124,13 @@ _BLACKLIST_PREFIX = "blacklist:"
 def _token_hash(token: str) -> str:
     """对 Token 做 SHA-256 摘要 (作为 Redis key, 不存明文)"""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _prune_blacklist() -> None:
+    """清理已过期的内存黑名单条目，避免 Redis 不可用时无限增长"""
+    now = time.time()
+    for h in [h for h, exp in _blacklist.items() if exp <= now]:
+        _blacklist.pop(h, None)
 
 
 def revoke_token(token: str, ttl: Optional[int] = None) -> None:
@@ -91,7 +150,8 @@ def revoke_token(token: str, ttl: Optional[int] = None) -> None:
         ttl = settings.JWT_ACCESS_EXPIRE_MINUTES * 60
 
     # 1) 无条件先写内存（立即可用，不依赖任何中间件）
-    _blacklist.add(token_h)
+    _blacklist[token_h] = time.time() + ttl
+    _prune_blacklist()
 
     # 2) 尽力写 Redis（异步调度 / 同步降级均可），失败只打 warning，不影响结果
     from app.core.redis import get_redis_client, is_redis_available
@@ -123,7 +183,8 @@ async def revoke_token_async(token: str, ttl: Optional[int] = None) -> None:
     if ttl is None:
         ttl = settings.JWT_ACCESS_EXPIRE_MINUTES * 60
 
-    _blacklist.add(token_h)
+    _blacklist[token_h] = time.time() + ttl
+    _prune_blacklist()
 
     from app.core.redis import get_redis_client, is_redis_available
     if is_redis_available():
@@ -131,8 +192,11 @@ async def revoke_token_async(token: str, ttl: Optional[int] = None) -> None:
         if redis is not None:
             try:
                 await redis.set(_BLACKLIST_PREFIX + token_h, "1", ex=ttl)
-            except Exception:
-                pass
+            except Exception as e:
+                warnings.warn(
+                    f"[revoke_token_async] Redis.set 异常 (内存已写入): {type(e).__name__}: {e}",
+                    stacklevel=2,
+                )
 
 
 def is_token_revoked(token: str) -> bool:
@@ -140,8 +204,11 @@ def is_token_revoked(token: str) -> bool:
     token_h = _token_hash(token)
 
     # 先检查内存 (覆盖 Redis 不可用 + 刚撤销尚未同步的情况)
-    if token_h in _blacklist:
-        return True
+    exp = _blacklist.get(token_h)
+    if exp is not None:
+        if exp > time.time():
+            return True
+        _blacklist.pop(token_h, None)
 
     # Redis 检查需要异步, 这里返回 False, 由异步路径 (extract_user_from_token_async) 精确检查
     return False
@@ -152,8 +219,11 @@ async def is_token_revoked_async(token: str) -> bool:
     token_h = _token_hash(token)
 
     # 先检查内存
-    if token_h in _blacklist:
-        return True
+    exp = _blacklist.get(token_h)
+    if exp is not None:
+        if exp > time.time():
+            return True
+        _blacklist.pop(token_h, None)
 
     # 再检查 Redis
     from app.core.redis import get_redis_client, is_redis_available
@@ -163,7 +233,7 @@ async def is_token_revoked_async(token: str) -> bool:
             try:
                 exists = await redis.exists(_BLACKLIST_PREFIX + token_h)
                 if exists:
-                    _blacklist.add(token_h)
+                    _blacklist[token_h] = time.time() + settings.JWT_ACCESS_EXPIRE_MINUTES * 60
                     return True
             except Exception:
                 pass
@@ -176,7 +246,7 @@ async def is_token_revoked_async(token: str) -> bool:
 # ============================================================
 
 def create_access_token(user_id: int, username: str, roles: Optional[list] = None) -> str:
-    """创建 Access Token — 15 分钟有效期"""
+    """创建 Access Token — 有效期取自 settings.JWT_ACCESS_EXPIRE_MINUTES"""
     now = int(time.time())
     payload = {
         "sub": str(user_id),
@@ -184,7 +254,7 @@ def create_access_token(user_id: int, username: str, roles: Optional[list] = Non
         "roles": roles or [],
         "type": "access",
         "iat": now,
-        "exp": now + 900,  # 15 分钟
+        "exp": now + settings.JWT_ACCESS_EXPIRE_MINUTES * 60,
         "jti": uuid.uuid4().hex,
     }
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
@@ -195,13 +265,13 @@ def create_access_token(user_id: int, username: str, roles: Optional[list] = Non
 # ============================================================
 
 def create_refresh_token(user_id: int) -> str:
-    """创建 Refresh Token — 7 天有效期"""
+    """创建 Refresh Token — 有效期取自 settings.JWT_REFRESH_EXPIRE_DAYS"""
     now = int(time.time())
     payload = {
         "sub": str(user_id),
         "type": "refresh",
         "iat": now,
-        "exp": now + 604800,  # 7 天
+        "exp": now + settings.JWT_REFRESH_EXPIRE_DAYS * 86400,
         "jti": uuid.uuid4().hex,
     }
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)

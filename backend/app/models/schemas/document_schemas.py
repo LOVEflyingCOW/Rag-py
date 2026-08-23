@@ -3,13 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional, List
 
-# Pydantic v1/v2 兼容: 项目固定 Pydantic v1.10+
+# Pydantic v1/v2 兼容
 from pydantic import BaseModel, Field
-try:
-    from pydantic import ConfigDict  # v2+
-except ImportError:  # pragma: no cover - v1 fallback
-    def ConfigDict(**kwargs):  # type: ignore
-        return kwargs
+from app.models.schemas._compat import ORMBaseModel
 
 __all__ = [
     "DocumentInfo",
@@ -30,7 +26,7 @@ class DocumentUploadRequest(BaseModel):
     description: Optional[str] = None
 
 
-class DocumentInfo(BaseModel):
+class DocumentInfo(ORMBaseModel):
     """文档信息响应"""
     id: int
     knowledge_base_id: int
@@ -42,11 +38,6 @@ class DocumentInfo(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        orm_mode = True
-
-    model_config = ConfigDict(from_attributes=True)
-
 
 class DocumentListResponse(BaseModel):
     """文档列表响应"""
@@ -56,18 +47,13 @@ class DocumentListResponse(BaseModel):
     page_size: int
 
 
-class ChunkInfo(BaseModel):
+class ChunkInfo(ORMBaseModel):
     """分块信息"""
     id: int
     document_id: int
     content: str
     chunk_index: int
     vector_index: int = -1
-
-    class Config:
-        orm_mode = True
-
-    model_config = ConfigDict(from_attributes=True)
 
 
 class DocumentUploadResponse(BaseModel):

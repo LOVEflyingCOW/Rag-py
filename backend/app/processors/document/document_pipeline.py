@@ -32,6 +32,7 @@ from .document_processor import DocumentProcessor
 from .semantic_chunker import SemanticChunker
 from ..embedding.embedding_service import EmbeddingService
 from ..retrieval.vector_store import VectorStoreManager
+from app.core.config import settings
 
 
 # ============================================================
@@ -147,9 +148,8 @@ class DocumentPipeline:
         self.chunker = chunker or SemanticChunker(
             max_chars=chunk_size, min_chars=min_chunk_chars, overlap=chunk_overlap
         )
-        self.embedding = embedding or EmbeddingService()
+        self.embedding = embedding or EmbeddingService.from_settings(settings)
         if vector_store_dir is None:
-            from app.core.config import settings
             vector_store_dir = settings.VECTOR_STORE_DIR
         self.vector_store_dir = vector_store_dir
         self.vector_manager = VectorStoreManager(vector_store_dir)

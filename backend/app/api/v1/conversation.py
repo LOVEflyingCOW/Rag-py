@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.logging import logger
 from app.models.response import ApiResponse
-from app.api.dependencies import get_current_user_optional, get_db_dep, CurrentUser
+from app.api.dependencies import get_current_user, get_db_dep, CurrentUser
 
 router = APIRouter(prefix="/conversation", tags=["Conversation"])
 
@@ -45,13 +45,10 @@ class MessageItem(BaseModel):
 
 @router.get("", response_model=ApiResponse[List[ConversationItem]])
 async def list_conversations(
-    user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_dep),
 ):
     """列出当前用户的所有会话"""
-    if user is None:
-        return ApiResponse[List[ConversationItem]](success=False, code=401, message="请先登录")
-
     from app.services.conversation_service import ConversationService
     service = ConversationService(db)
     raw = await service.list_conversations(user.user_id)
@@ -72,13 +69,10 @@ async def list_conversations(
 @router.post("", response_model=ApiResponse[ConversationItem])
 async def create_conversation(
     payload: ConversationCreate,
-    user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_dep),
 ):
     """创建一个新会话"""
-    if user is None:
-        return ApiResponse[ConversationItem](success=False, code=401, message="请先登录")
-
     from app.services.conversation_service import ConversationService
     service = ConversationService(db)
     conv = await service.create_conversation(
@@ -86,6 +80,10 @@ async def create_conversation(
         title=payload.title or "新对话",
         knowledge_base_id=payload.knowledge_base_id,
     )
+    if conv is None:
+        return ApiResponse[ConversationItem](
+            success=False, code=403, message="知识库不存在或无权访问"
+        )
     return ApiResponse[ConversationItem](
         data=ConversationItem(
             id=conv.id,
@@ -101,13 +99,10 @@ async def create_conversation(
 @router.get("/{conv_id}", response_model=ApiResponse[List[MessageItem]])
 async def get_messages(
     conv_id: int,
-    user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_dep),
 ):
     """获取一个会话的完整消息历史"""
-    if user is None:
-        return ApiResponse[List[MessageItem]](success=False, code=401, message="请先登录")
-
     from app.services.conversation_service import ConversationService
     service = ConversationService(db)
 
@@ -133,13 +128,14 @@ async def get_messages(
 @router.delete("/{conv_id}", response_model=ApiResponse[bool])
 async def delete_conversation(
     conv_id: int,
-    user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db_dep),
 ):
-    """删除一个会话及其所有消息"""
-    if user is None:
-        return ApiResponse[bool](success=False, code=401, message="请先登录")
+    """删除一个会话及其所有消息
 
+    ⚠️ 必须登录（TD-5 修复：原 get_current_user_optional + return code=401 是 anti-pattern，
+       HTTP 状态码仍是 200，DDT 扫描视为漏洞。改用 get_current_user 强制 401。）
+    """
     from app.services.conversation_service import ConversationService
     service = ConversationService(db)
     ok = await service.delete_conversation(conv_id, user.user_id)

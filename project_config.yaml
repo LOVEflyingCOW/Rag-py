@@ -1,0 +1,66 @@
+# ============================================================
+#  Test Platform · RAG-PY 项目配置（🟨 项目适配层）
+# ------------------------------------------------------------
+#  本文件是 test-platform 通用化骨架的「项目适配层」：
+#    - 用本文件显式声明 RAG-PY 的路径/模块/插件映射，
+#      让通用内核 conftest_plugins 不再依赖硬编码的 RAG-PY fallback。
+#    - 新项目接入时，复制本文件并修改 project / plugins 两节即可。
+# ============================================================
+
+# -------------------- 项目相关 --------------------
+project:
+  name: "rag-py"
+  backend_root: "backend"
+  app_module: "app"
+  main_app_attr: "app"
+
+  get_db_dep_path: "app.api.dependencies:get_db_dep"
+
+  entities_module: "app.models.entities"
+  base_metadata_path: "app.models.database:Base"
+
+  security_module: "app.core.security"
+  fn_hash_password: "hash_password"
+  fn_create_access_token: "create_access_token"
+  fn_create_refresh_token: "create_refresh_token"
+
+  user_model_path: "app.models.entities:User"
+  user_fields:
+    username: "username"
+    email: "email"
+    password_hash: "password_hash"
+    is_active: "is_active"
+    is_admin: "is_admin"
+  user_default_password: "Test123456"
+
+  kb_model_path: "app.models.entities:KnowledgeBase"
+  document_model_path: "app.models.entities:Document"
+
+  audit_tasks_module: "app.tasks.audit_tasks"
+  audit_task_name: "write_audit_log"
+
+  factories_module: "factories.ragpy_factories"
+  settings_path: "app.core.config:settings"
+
+
+# -------------------- 插件映射 --------------------
+plugins:
+  db_plugin:         "conftest_plugins.db_plugin_default"
+  redis_plugin:      "conftest_plugins.redis_plugin_default"
+  auth_plugin:       "conftest_plugins.auth_plugin_default"
+  data_plugin:       "conftest_plugins.data_plugin_default"
+  factory_plugin:    "conftest_plugins.factory_plugin_default"
+  api_client_plugin: "conftest_plugins.api_client_plugin_default"
+
+
+# -------------------- pytest / 工具链默认参数（scripts 读取） --------------------
+pytest:
+  paths:
+    - "tests/unit"
+    - "tests/integration"
+    - "tests/api"
+    - "tests/phases"
+  exclude_marks: ["load", "slow"]
+  report_dir: "reports"
+  htmlcov_dir: "htmlcov"
+  maxfail: 5

@@ -51,6 +51,17 @@ CHANNEL_CUSTOM = "custom"
 VALID_CHANNELS = {CHANNEL_SHOPIFY, CHANNEL_GENERIC, CHANNEL_WECHAT, CHANNEL_SLACK, CHANNEL_CUSTOM}
 
 
+# Shopify 订单 / 产品同步主题 (webhook X-Shopify-Topic)
+SHOPIFY_ORDER_TOPICS = {
+    "orders/create", "orders/update", "orders/updated", "orders/cancelled",
+    "orders/fulfilled", "orders/paid", "orders/partially_fulfilled",
+}
+
+SHOPIFY_PRODUCT_TOPICS = {
+    "products/create", "products/update", "products/updated", "products/delete",
+}
+
+
 # ============ 数据结构 ============
 
 @dataclass
@@ -247,7 +258,192 @@ class IntegrationService:
             },
         )
 
-    # ---------- 4) 回复格式适配 ----------
+    # ---------- 4) Shopify 订单/产品同步（入库为可检索内容） ----------
+    @staticmethod
+    def detect_shopify_sync_topic(topic: Optional[str]) -> Optional[str]:
+        """判断 Shopify webhook topic 是否为订单/产品同步主题。
+
+        返回 "order" / "product" / None。
+        """
+        if not topic:
+            return None
+        t = str(topic).strip().lower().strip("/")
+        if t in SHOPIFY_ORDER_TOPICS:
+            return "order"
+        if t in SHOPIFY_PRODUCT_TOPICS:
+            return "product"
+        return None
+
+    @staticmethod
+    def _strip_html(text: Optional[str]) -> str:
+        if not text:
+            return ""
+        import re as _re
+        text = _re.sub(r"<[^>]+>", " ", str(text))
+        text = _re.sub(r"&nbsp;|&amp;|&lt;|&gt;|&quot;", " ", text)
+        return _re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def _safe_text(value: Any, default: str = "") -> str:
+        if value is None:
+            return default
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value).strip()
+
+    @classmethod
+    def normalize_shopify_order(cls, payload: Dict[str, Any]) -> str:
+        """把 Shopify 订单 webhook 负载归一化成可检索的结构化文本。"""
+        if not isinstance(payload, dict):
+            return ""
+        ref = (
+            cls._safe_text(payload.get("name"))
+            or cls._safe_text(payload.get("order_number"))
+            or f"#{payload.get('id')}"
+        )
+        lines = [f"[Shopify 订单] {ref}"]
+
+        if payload.get("id") is not None:
+            lines.append(f"订单ID: {payload.get('id')}")
+        if payload.get("email"):
+            lines.append(f"邮箱: {cls._safe_text(payload.get('email'))}")
+        if payload.get("created_at") or payload.get("processed_at"):
+            lines.append(
+                f"下单时间: {cls._safe_text(payload.get('created_at') or payload.get('processed_at'))}"
+            )
+
+        customer = payload.get("customer")
+        if isinstance(customer, dict):
+            customer_name = " ".join(
+                cls._safe_text(customer.get(k))
+                for k in ("first_name", "last_name")
+                if customer.get(k)
+            )
+            if customer_name:
+                lines.append(f"客户: {customer_name}")
+            if customer.get("email") and not payload.get("email"):
+                lines.append(f"客户邮箱: {cls._safe_text(customer.get('email'))}")
+
+        financial = cls._safe_text(payload.get("financial_status"))
+        fulfillment = cls._safe_text(payload.get("fulfillment_status"))
+        if financial and fulfillment:
+            lines.append(f"状态: 财务={financial} / 履约={fulfillment}")
+        elif financial or fulfillment:
+            lines.append(f"状态: {financial or fulfillment}")
+
+        total = cls._safe_text(payload.get("total_price"))
+        currency = cls._safe_text(payload.get("currency") or payload.get("presentment_currency"))
+        if total and currency:
+            lines.append(f"订单金额: {total} {currency}")
+        elif total:
+            lines.append(f"订单金额: {total}")
+
+        shipping = payload.get("shipping_address")
+        if isinstance(shipping, dict):
+            addr_parts = [
+                cls._safe_text(shipping.get("name")),
+                cls._safe_text(shipping.get("address1")),
+                cls._safe_text(shipping.get("city")),
+                cls._safe_text(shipping.get("province")),
+                cls._safe_text(shipping.get("country")),
+                cls._safe_text(shipping.get("zip")),
+                cls._safe_text(shipping.get("phone")),
+            ]
+            addr = " ".join(p for p in addr_parts if p)
+            if addr:
+                lines.append(f"收货地址: {addr}")
+
+        line_items = payload.get("line_items")
+        if isinstance(line_items, list) and line_items:
+            lines.append("商品明细:")
+            for item in line_items:
+                if not isinstance(item, dict):
+                    continue
+                title = cls._safe_text(item.get("title")) or "未命名商品"
+                qty = item.get("quantity")
+                sku = cls._safe_text(item.get("sku"))
+                variant = cls._safe_text(item.get("variant_title"))
+                price = cls._safe_text(item.get("price"))
+                seg = title
+                if qty is not None:
+                    seg += f" x {qty}"
+                meta = " / ".join(
+                    x for x in (
+                        f"SKU: {sku}" if sku else "",
+                        f"变体: {variant}" if variant else "",
+                        f"单价: {price}" if price else "",
+                    ) if x
+                )
+                if meta:
+                    seg += f" ({meta})"
+                lines.append(f"  - {seg}")
+
+        return "\n".join(lines)
+
+    @classmethod
+    def normalize_shopify_product(cls, payload: Dict[str, Any]) -> str:
+        """把 Shopify 产品 webhook 负载归一化成可检索的结构化文本。"""
+        if not isinstance(payload, dict):
+            return ""
+        title = cls._safe_text(payload.get("title")) or "未命名产品"
+        lines = [f"[Shopify 产品] {title}"]
+
+        if payload.get("id") is not None:
+            lines.append(f"产品ID: {payload.get('id')}")
+        if payload.get("handle"):
+            lines.append(f"Handle: {cls._safe_text(payload.get('handle'))}")
+        if payload.get("vendor"):
+            lines.append(f"供应商: {cls._safe_text(payload.get('vendor'))}")
+        if payload.get("product_type"):
+            lines.append(f"类型: {cls._safe_text(payload.get('product_type'))}")
+        if payload.get("tags"):
+            lines.append(f"标签: {cls._safe_text(payload.get('tags'))}")
+        if payload.get("status"):
+            lines.append(f"状态: {cls._safe_text(payload.get('status'))}")
+        if payload.get("created_at") or payload.get("published_at"):
+            lines.append(
+                f"时间: {cls._safe_text(payload.get('created_at') or payload.get('published_at'))}"
+            )
+
+        body = cls._strip_html(payload.get("body_html"))
+        if body:
+            lines.append(f"简介: {body[:1000]}")
+
+        variants = payload.get("variants")
+        if isinstance(variants, list) and variants:
+            lines.append("变体:")
+            for v in variants:
+                if not isinstance(v, dict):
+                    continue
+                vtitle = cls._safe_text(v.get("title")) or "默认变体"
+                sku = cls._safe_text(v.get("sku"))
+                price = cls._safe_text(v.get("price"))
+                qty = v.get("inventory_quantity")
+                seg = vtitle
+                meta = " / ".join(
+                    x for x in (
+                        f"SKU: {sku}" if sku else "",
+                        f"价格: {price}" if price else "",
+                        f"库存: {qty}" if qty is not None else "",
+                    ) if x
+                )
+                if meta:
+                    seg += f" ({meta})"
+                lines.append(f"  - {seg}")
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def build_sync_filename(kind: str, payload: Dict[str, Any]) -> str:
+        """根据同步类型与负载生成可读的文档文件名。"""
+        if kind == "order":
+            ref = payload.get("name") or payload.get("order_number") or payload.get("id") or "unknown"
+        else:
+            ref = payload.get("title") or payload.get("handle") or payload.get("id") or "unknown"
+        safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in str(ref))[:80]
+        return f"shopify_{kind}_{safe or 'unknown'}.txt"
+
+    # ---------- 5) 回复格式适配 ----------
     def render_reply_for_channel(self, channel: str, reply: OutboundReply,
                                  compact: bool = False) -> Dict[str, Any]:
         """把统一的 OutboundReply 渲染为不同渠道所需的响应格式"""
