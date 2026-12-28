@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import Optional
 
 import redis.asyncio as aioredis
+
 from redis.asyncio import Redis
 
 from app.core.config import settings
@@ -80,9 +81,7 @@ async def init_redis() -> bool:
     except Exception as e:
         _redis_available = False
         _redis_client = None
-        logger.warning(
-            "Redis unavailable, falling back to in-memory mode: %s", str(e)
-        )
+        logger.warning("Redis unavailable, falling back to in-memory mode: %s", str(e))
         return False
 
 

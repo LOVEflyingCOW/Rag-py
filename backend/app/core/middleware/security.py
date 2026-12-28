@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import Request, Response
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+
 
 # 请求体最大 10MB
 MAX_BODY_SIZE = 10 * 1024 * 1024

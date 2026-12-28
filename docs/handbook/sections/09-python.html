@@ -1,0 +1,136 @@
+<section class="chapter">
+  <h2>第 10 章 Python 语法小课堂: 用项目自己的代码学</h2>
+  <p>这一章给刚接触 Python 的读者。每个知识点都配一段项目里<em>真实</em>的代码, 然后逐行解释。读完回头再看前面的章节会顺很多。</p>
+
+  <h3>10.1 导入、类型标注、<code>from __future__ import annotations</code></h3>
+  {{code:backend/app/services/evaluation_service.py|range=20-32|title=一个文件的开头}}
+  <ul>
+    <li><code>from __future__ import annotations</code>: 让函数签名里的类型标注延迟求值。好处是可以写 <code>"EvalQuery"</code> 这种还没定义的名字, 也可以写 <code>list[int]</code> 而不用 <code>List[int]</code>。项目里的 Python 文件几乎都以它开头。</li>
+    <li><code>from dataclasses import dataclass</code>: 从标准库的 <code>dataclasses</code> 模块导入 <code>dataclass</code> 这一个名字。<code>from pathlib import Path</code> 同理。</li>
+    <li><code>from typing import Any, Dict, List, Optional, Sequence, Tuple</code>: 这些是「类型标注」用的工具。<b>类型标注不改变程序的运行</b>, 但它告诉读代码的人和工具 (mypy) 这个变量应该是什么。</li>
+    <li><code>Optional[float]</code> = 「要么是 float, 要么是 None」。<code>List[str]</code> = 元素都是 str 的列表。<code>Dict[str, int]</code> = 键是 str、值是 int 的字典。<code>Tuple[A, B]</code> = 固定两项的元组。</li>
+    <li><code>BACKEND_DIR = Path(__file__).resolve().parents[2]</code>: <code>__file__</code> 是当前文件的路径; <code>resolve()</code> 变成绝对路径; <code>parents[2]</code> 是往上数两层目录。<code>Path</code> 对象可以用 <code>/</code> 拼路径: <code>BACKEND_DIR / "evaluation"</code>。</li>
+  </ul>
+
+  <h3>10.2 函数、默认参数、返回值</h3>
+  {{code:backend/app/services/evaluation_service.py|start=def load_dataset(|lines=4|title=一个带默认参数的函数}}
+  <ul>
+    <li><code>def load_dataset(path: Optional[Path] = None) -> EvalDataset:</code> 函数名 <code>load_dataset</code>, 参数 <code>path</code> 可以不传 (默认 <code>None</code>), 箭头后面是返回值的类型。</li>
+    <li><code>source = Path(path) if path else DEFAULT_DATASET_PATH</code>: 「条件表达式」(三元), 等价于 «如果 path 有值就用它, 否则用默认»。<code>if path</code> 在这里的意思是 «path 不是 None» (空值在 Python 里算「假」)。</li>
+  </ul>
+
+  <h3>10.3 列表、字典、推导式</h3>
+  {{code:backend/app/services/retrieval_service.py|start=        cosine_by_id: Dict[int, float] = |lines=1|title=字典推导式}}
+  <ul>
+    <li>这一行把一个列表 <code>vector_hits</code> 变成一个字典: 每个 <code>hit.chunk_id</code> 是键, <code>hit.score</code> 是值。等价的写法:</li>
+  </ul>
+  <pre><code>cosine_by_id = {}
+for hit in vector_hits:
+    cosine_by_id[hit.chunk_id] = hit.score</code></pre>
+  <ul>
+    <li><code>list(dict.fromkeys([...]))</code> (检索主流程里): <code>dict.fromkeys</code> 利用字典的键不重复, 把列表<b>去重且保持顺序</b>, 再转回列表。</li>
+    <li><code>[chunk_id for chunk_id, _score in keyword_hits if chunk_id in rows]</code>: 列表推导式, 带条件。名字里的下划线 <code>_score</code> 是约定: «这个值我用不到»。</li>
+    <li><code>sorted(fused.items(), key=lambda item: (-item[1], item[0]))</code>: 按元组排序 —— 先按分数<b>降序</b> (取负号), 分数相同再按 chunk_id 升序。<code>lambda item: ...</code> 是一个匿名函数。</li>
+    <li><code>dict.get(key, default)</code>: 键不存在时返回默认值, 不报错。<code>setdefault(key, default)</code>: 不存在就先放进去再返回。</li>
+    <li><code>zip(a, b)</code>: 把两个列表一对一配对; <code>enumerate(xs, start=1)</code>: 同时拿到下标和元素。</li>
+  </ul>
+
+  <h3>10.4 dataclass: 只用来装数据的类</h3>
+  {{code:backend/app/services/chat_service.py|range=109-116|title=Citation: 一个 dataclass}}
+  <ul>
+    <li><code>@dataclass</code> 是「装饰器」—— 写在类上面, Python 会自动生成 <code>__init__</code>、<code>__repr__</code>、<code>__eq__</code>。你就能写 <code>Citation(index=1, chunk_id=5)</code>。</li>
+    <li>带默认值的字段 (<code>= None</code>) 必须放在没有默认值的字段后面。</li>
+    <li>类里面的 <code>def to_dict(self) -> Dict[str, Any]:</code> 是方法; <code>self</code> 代表对象自己, 调用 <code>citation.to_dict()</code> 时 Python 自动传进去。</li>
+  </ul>
+
+  <h3>10.5 字符串格式化: % 和 f-string</h3>
+  {{code:backend/app/services/vector_index.py|start=    raise VectorDimensionMismatch(|lines=5|title=% 格式化}}
+  <ul>
+    <li><code>"... %d ... %s ..." % (a, b)</code>: 最老的格式化方式。<code>%d</code> 放整数, <code>%s</code> 放任何东西 (转成字符串), <code>%.3f</code> 放三位小数。</li>
+    <li>f-string 写法是 <code>f"kb {kb_id}"</code>, 更易读; 项目里两种都有, 新代码随便用哪种, 清楚就行。</li>
+    <li>多行字符串用三引号 <code>"""..."""</code> (系统提示词就是这么写的); <code>.strip()</code> 去掉两端空白, <code>.lower()</code> 转小写, <code>a in b</code> 判断包含。</li>
+  </ul>
+
+  <h3>10.6 异常: try / except / else / finally</h3>
+  {{code:backend/app/services/ingestion.py|start=    except (DocumentExtractionError, VectorDimensionMismatch, EmbeddingUnavailable) as exc:|end=        return _mark_failed(db, doc_id, "%s: %s" % (type(exc).__name__, str(exc)[:500]))|title=两种失败, 两种处理}}
+  <ul>
+    <li><code>try:</code> 里的代码出错时, Python 沿着调用栈找第一个能处理这种异常的 <code>except</code>。<code>except A as exc:</code> 把异常对象命名为 <code>exc</code>。</li>
+    <li>可以捕获多种: <code>except (A, B) as exc:</code>。最后一个 <code>except Exception as exc:</code> 是兜底 (<code>Exception</code> 是几乎所有错误的基类)。</li>
+    <li><code>type(exc).__name__</code> 是异常的类名 (比如 «IntegrityError»), <code>str(exc)[:500]</code> 是错误信息的前 500 个字符 —— 截断是为了不让一条坏数据把日志撑爆。</li>
+    <li><code>raise</code> 抛出异常; 测试里用 <code>with pytest.raises(ValueError): ...</code> 断言 «这段代码应该抛这个异常»。</li>
+    <li><code>finally:</code> 不管有没有出错都会执行 (释放资源用); <code>else:</code> 只在没出错时执行。</li>
+  </ul>
+
+  <h3>10.7 上下文管理器: with 和 async with</h3>
+  {{code:backend/app/cli.py|start=    async with AsyncSessionLocal() as db:|lines=3|title=async with: 进出时自动做事}}
+  <ul>
+    <li><code>with</code> / <code>async with</code> 包住一段代码: 进入时做准备工作, 离开时 (无论有没有出错) 做收尾 —— 关文件、提交或回滚事务、释放连接。</li>
+    <li>这里的 <code>AsyncSessionLocal()</code> 是一个「会话工厂」, 调用它得到一个会话; <code>as db</code> 给它起名。</li>
+    <li>自己写一个也很常见: 一个带 <code>__enter__</code> / <code>__exit__</code> 方法的类就行 (项目里的 <code>_swallow</code> 就是, 用来 «关服务时的每一步都尽力执行, 不因为一步失败就跳过后面的»)。</li>
+  </ul>
+
+  <h3>10.8 异步: async def、await、为什么要放线程池</h3>
+  {{code:backend/app/services/vector_index.py|start=    async def ensure_indexed(|lines=12|title=async / await}}
+  <ul>
+    <li><code>async def</code> 定义「协程函数」; 调用它得到一个协程对象, 要用 <code>await</code> 才真正执行。<code>await</code> 的意思是 «这里要等 (比如等数据库返回), 等的时候事件循环可以去处理别的请求»。</li>
+    <li>异步的好处只在「等待」多的地方体现 (网络、数据库)。纯计算 (分块、向量化) 不会因为写成 async 就变快, 反而会<b>卡住</b>事件循环 —— 所以它们用
+      <code>await asyncio.to_thread(func, ...)</code> 丢到线程池里 (2.1 节)。</li>
+    <li><code>while True: ... if not rows: break</code>: 循环直到条件满足。<code>await self.db.commit()</code> 提交事务。</li>
+    <li>规则: <code>async def</code> 函数里才能 <code>await</code>; 一个 <code>async</code> 函数只能从另一个 <code>async</code> 函数里 <code>await</code>, 最外层用 <code>asyncio.run(...)</code> 启动 (CLI 就是这么做的)。</li>
+  </ul>
+
+  <h3>10.9 生成器: yield</h3>
+  {{code:test-platform/conftest_plugins/db_plugin_default.py|start=    def _isolate_rows():|end=            _reset_state()|title=pytest 的 fixture 是一个生成器}}
+  <ul>
+    <li><code>yield</code> 让一个函数变成「生成器」: 执行到 <code>yield</code> 先停下, 把控制权交出去; 别人说 «继续» 时再从停下的地方接着跑。</li>
+    <li>pytest 正是用这个机制做 fixture 的 «前半段准备, 后半段清理»: <code>yield</code> 之前是准备, 之后是清理。夹在中间的 <code>yield</code> 还可以 <code>return</code> 一个值给用例用 (像 <code>mock_llm_provider</code> 的 <code>yield mock</code>)。</li>
+    <li>SSE 流式回答 (<code>answer_stream</code>) 也是生成器: 每生成一段就 <code>yield</code> 一个事件。<code>async for event in ...</code> 用来遍历异步生成器。</li>
+  </ul>
+
+  <h3>10.10 装饰器和依赖注入</h3>
+  {{code:backend/app/api/dependencies.py|start=def require_permission(|end=    return checker|title=一个「返回函数的函数」就是装饰器工厂}}
+  <ul>
+    <li><code>@something</code> 语法等价于 <code>f = something(f)</code>。FastAPI、pytest 都大量用它: <code>@router.post("")</code> 注册路由, <code>@pytest.fixture</code> 声明 fixture,
+      <code>@dataclass</code> 生成方法, <code>@staticmethod</code> / <code>@property</code> 也是。</li>
+    <li><code>require_permission("kb", "create")</code> 先被调用, 返回里面的 <code>checker</code> 函数 (「闭包」: 内层函数记住了外层的 <code>resource</code> 和 <code>action</code>)。
+      FastAPI 在请求进来时调用 <code>checker</code>, 它依赖 <code>get_current_user</code> —— 这叫「依赖注入」: 接口声明自己需要什么, 框架负责准备好并传进来。</li>
+    <li><code>Depends(...)</code> 是声明依赖的写法; 测试里 <code>app.dependency_overrides[get_db_dep] = ...</code> 把某个依赖换成假的 (9.3 节)。</li>
+  </ul>
+
+  <h3>10.11 嵌套函数和 nonlocal</h3>
+  {{code:backend/app/services/chat_service.py|start=    valid: Dict[int, Citation] = {}|end=    return _CITATION_RE.sub(replace, answer)|title=回调函数修改外层变量}}
+  <ul>
+    <li><code>replace</code> 是定义在函数里面的函数, 它读了外层的 <code>valid</code> 和 <code>removed</code>。读没问题; 但要<b>赋值</b>外层变量, 必须声明 <code>nonlocal removed</code>
+      (否则 Python 会把它当成一个局部变量)。</li>
+    <li><code>_CITATION_RE.sub(replace, answer)</code>: 正则替换, 每匹配一处就调用 <code>replace(match)</code>, 用它的返回值替换原文。<code>match.group(1)</code> 是第一个括号里匹配到的内容。</li>
+    <li><code>match.group(1) or match.group(2)</code>: «如果第 1 组是空的就用第 2 组» —— 正则里两种引用写法各占一组, 总有一个非空。</li>
+  </ul>
+
+  <h3>10.12 类、继承、属性</h3>
+  {{code:backend/app/processors/embedding/embedding_service.py|start=class SentenceTransformerEmbeddingProvider(BaseEmbeddingProvider):|end=    name = "local_model"|title=继承: 先写一个基类, 再写各种实现}}
+  <ul>
+    <li>括号里的 <code>BaseEmbeddingProvider</code> 是父类: 子类自动拥有父类的方法, 需要时再覆盖 (<code>encode</code>、<code>signature</code>)。这叫「多态」: 调用方只认基类的接口, 不关心具体是哪个实现 —— 换 embedding 不用改检索代码, 靠的就是这个。</li>
+    <li><code>name = "local_model"</code> 是类属性 (所有实例共享)。<code>self.model = ...</code> 是实例属性 (每个对象自己的), 一般在 <code>__init__</code> 里赋值。</li>
+    <li><code>@property</code> 把一个方法变成看起来像属性的的东西: <code>embedding.signature</code> 其实调了一个函数, 但用起来像字段。</li>
+  </ul>
+
+  <h3>10.13 argparse: 命令行参数</h3>
+  {{code:backend/start.py|start=def main(|end=    args = parser.parse_args(argv)|title=start.py: 解析命令行}}
+  <ul>
+    <li><code>argparse</code> 是标准库的命令行解析器。<code>add_argument("--port", type=int, default=8000)</code>: 声明一个可选参数 <code>--port</code>, 是整数, 默认 8000。
+      <code>action="store_true"</code> 的参数是开关 (不传就是 False)。</li>
+    <li><code>parser.parse_args(argv)</code> 返回一个对象, 参数作为属性: <code>args.port</code>。不传 <code>argv</code> 时它读 <code>sys.argv</code> (命令行)。</li>
+    <li><code>list[str] | None = None</code>: 3.10 以后可以这么写联合类型, 等价于 <code>Optional[List[str]]</code>。</li>
+  </ul>
+
+  <h3>10.14 <code>if __name__ == "__main__":</code> 和 <code>__all__</code></h3>
+  <ul>
+    <li><code>if __name__ == "__main__": raise SystemExit(main())</code>: 这个文件被<b>直接运行</b> (<code>python -m app.cli</code>) 时才执行里面的代码; 被 import 时不执行。
+      几乎每个能当脚本用的 .py 文件末尾都有它。<code>raise SystemExit(code)</code> 用退出码结束进程 (0 成功, 非 0 失败), CI 就是靠退出码判断的。</li>
+    <li><code>__all__ = ["RetrievedHit", "RetrievalService", ...]</code>: 声明 «<code>from app.services.retrieval_service import *</code> 时只导出这些名字», 也是给读代码的人一份「这个模块对外提供什么」的清单。</li>
+    <li><code># type: ignore[assignment]</code>: 告诉 mypy «这一行我知道类型不完全对, 别报»。要用得少、要有理由 (项目里只用在 SQLAlchemy 的列标注上), 用多了类型检查就失去意义。</li>
+  </ul>
+
+  <div class="try">挑一个你最想弄懂的语法, 在 <code>backend/</code> 下开一个 Python 交互式环境 (<code>python</code>), 把那一小段抄进去改着玩:
+  比如把 <code>rrf_fuse([[7, 3, 9]])</code> 的输入换成别的列表, 看返回值怎么变 —— 它是一个纯函数, 不需要数据库就能试。</div>
+</section>

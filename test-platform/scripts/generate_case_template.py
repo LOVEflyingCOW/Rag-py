@@ -1,82 +1,55 @@
 #!/usr/bin/env python3
 """
 Test Platform - 测试用例脚手架生成器
-用法:
-    python generate_case_template.py --module kb_service --type unit
-    python generate_case_template.py --module chat_api   --type api
-    python generate_case_template.py --module rag_flow   --type integration
-生成的文件会写到 backend/tests/<type>/test_<module>.py
+
+用法 (仓库根目录):
+    python test-platform/scripts/generate_case_template.py --module kb_service --type unit
+    python test-platform/scripts/generate_case_template.py --module chat_api --type api
+    python test-platform/scripts/generate_case_template.py --module rag_flow --type integration
+
+做的事: 把 test-platform/templates/test_<type>_template.py 复制成 backend/tests/<type>/test_<module>.py,
+并把模板里的占位名字 (Xxx / xxx) 换成 --module 对应的名字。模板本身就是一份可读的用例,
+里面的 TODO 注释指出要改哪里; 改完把不相关的用例删掉。
 """
+
 import argparse
+import re
+
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+
+ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES = ROOT / "test-platform" / "templates"
 
-HEADER = '''\
-"""
-{type_title}测试: {module}
-生成时间: {date}
-设计原则: 先 AAA(Arrange-Act-Assert)，再 Given-When-Then
-"""
-import pytest
-'''
 
-UNIT_IMPORTS = '''\
-# 如需 DB 夹具：from tests.conftest import db_session  # noqa: F401 (pytest 自动注入)
-'''
-
-API_IMPORTS = '''\
-# api_client 是 httpx.AsyncClient(ASGITransport)，真中间件 + 假 TCP
-# auth headers: test_user.auth_headers = {"Authorization": "Bearer <token>"}
-'''
-
-INTEGRATION_IMPORTS = '''\
-# 集成测试：夹具可组合 db_session + api_client + test_kb + test_document
-'''
-
-BODY = '''\
-
-pytestmark = pytest.mark.asyncio  # 也可在 pytest.ini 开 asyncio_mode=auto 省略本行
-
-
-class Test{module_camel}:
-    """测试套件: {module}"""
-
-    async def test_{module}_sanity_check_always_pass(self):
-        """sanity：确保这个文件能被 pytest 收集和执行"""
-        assert 1 + 1 == 2
-
-    # TODO: 按 AAA 模式补充真实用例
-    # Arrange  -> 准备数据 / Mock 依赖
-    # Act      -> 调用被测函数 / API
-    # Assert   -> 断言返回值 + 副作用（DB行、Redis key、日志）
-'''
+def render(template: str, module: str) -> str:
+    """把模板里的占位名字换成模块名: Xxx -> 模块的类名写法, xxx -> 模块名"""
+    camel = "".join(part.capitalize() or "_" for part in re.split(r"[^0-9a-zA-Z]+", module))
+    text = template.replace("Xxx", camel).replace("xxx", module)
+    # 模板里的类名自带后缀 (TestXxxApi / TestXxxFlow): 模块名本身以同样后缀结尾时别重复成 TestXxxApiApi
+    for suffix in ("Api", "Flow", "Strategy"):
+        text = text.replace(suffix + suffix, suffix)
+    first_line_end = text.find("\n")
+    return text[:first_line_end] + " (由 generate_case_template.py 生成, 改完删掉本行)" + text[first_line_end:]
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--module", required=True, help="模块名，如 kb_service / chat_api")
+    ap = argparse.ArgumentParser(description="从模板生成测试文件骨架")
+    ap.add_argument("--module", required=True, help="模块名, 如 kb_service / chat_api (只允许字母、数字、下划线)")
     ap.add_argument("--type", required=True, choices=["unit", "api", "integration"])
+    ap.add_argument("--force", action="store_true", help="目标文件已存在时覆盖")
     args = ap.parse_args()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", args.module):
+        ap.error("--module 只允许字母、数字、下划线, 且以字母开头")
 
-    from datetime import datetime
-    type_title = {"unit": "单元", "api": "HTTP API 契约", "integration": "集成"}[args.type]
-    module_camel = args.module.replace("_", " ").title().replace(" ", "")
-
-    content = HEADER.format(type_title=type_title, module=args.module,
-                            date=datetime.now().strftime("%Y-%m-%d"))
-    content += {"unit": UNIT_IMPORTS, "api": API_IMPORTS,
-                "integration": INTEGRATION_IMPORTS}[args.type]
-    content += BODY.format(module_camel=module_camel, module=args.module)
-
-    out = ROOT / "backend" / "tests" / args.type / f"test_{args.module}.py"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        print(f"[SKIP] 已存在: {out.relative_to(ROOT)}")
+    template = TEMPLATES / ("test_%s_template.py" % args.type)
+    out = ROOT / "backend" / "tests" / args.type / ("test_%s.py" % args.module)
+    if out.exists() and not args.force:
+        print("[SKIP] 已存在: %s (要覆盖加 --force)" % out.relative_to(ROOT))
         return
-    out.write_text(content, encoding="utf-8")
-    print(f"[OK]   生成: {out.relative_to(ROOT)}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render(template.read_text(encoding="utf-8"), args.module), encoding="utf-8", newline="\n")
+    print("[OK]   生成: %s" % out.relative_to(ROOT))
 
 
 if __name__ == "__main__":

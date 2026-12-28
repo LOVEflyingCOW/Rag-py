@@ -1,22 +1,21 @@
 name: Load Test (locust)
 
 # ============================================================
-#  PHASE7-P1 · locust 压测 CI Workflow
-#  手动触发（workflow_dispatch），不自动跑（避免每个 PR 都跑 30s+ 压测）
+#  locust 压测 (手动触发, workflow_dispatch)
 #
-#  使用方式:
-#    GitHub Actions UI → Load Test (locust) → Run workflow
-#    可选参数:
-#      - scenario: mixed / health / auth / kb / rag / chat
-#      - users: 并发用户数（默认 50）
-#      - spawn_rate: 每秒启动用户数（默认 5）
-#      - run_time: 持续时间（默认 30s）
+#  使用: GitHub Actions UI → Load Test (locust) → Run workflow
+#    scenario:    mixed / health / auth / kb / rag / chat
+#    users:       并发用户数 (默认 50)
+#    spawn_rate:  每秒启动的用户数 (默认 5)
+#    run_time:    持续时间 (默认 30s; 整个 job 的上限是 timeout-minutes)
 #
-#  产物:
-#    - locust_<scenario>_<timestamp>.html (HTML 报告)
-#    - locust_<scenario>_<timestamp>_stats.csv (统计)
-#    - locust_<scenario>_<timestamp>_failures.csv (失败详情)
-#    - locust_<scenario>_<timestamp>_stats_history.csv (历史曲线)
+#  通过标准: locust 以 --exit-code-on-error 运行, 只要有失败请求 job 就失败。
+#
+#  产物: HTML 报告 + stats / failures / stats_history CSV
+#
+#  环境变量名必须和 backend/app/core/config.py 的 Settings 一致
+#  (DATABASE_URL / DATABASE_SYNC_URL / SECRET_KEY ...)。以前这里写的 DB_HOST、
+#  JWT_SECRET_KEY 等应用根本读不到。
 # ============================================================
 
 on:
@@ -45,22 +44,25 @@ on:
         default: "5"
         type: string
       run_time:
-        description: "持续时间 (e.g. 30s, 2m, 1h)"
+        description: "持续时间 (例如 30s、2m)"
         required: true
         default: "30s"
         type: string
 
 env:
-  PYTHON_VERSION: '3.11'
-  WORKDIR: backend
+  PYTHON_VERSION: "3.11"
+  # inputs 只通过 env 传给 shell, 不做字符串拼接 (避免脚本注入)
+  SCENARIO: ${{ github.event.inputs.scenario }}
+  USERS: ${{ github.event.inputs.users }}
+  SPAWN_RATE: ${{ github.event.inputs.spawn_rate }}
+  RUN_TIME: ${{ github.event.inputs.run_time }}
 
 jobs:
   locust:
     name: locust (${{ github.event.inputs.scenario }}, ${{ github.event.inputs.users }} users)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
-    # --- Service containers: PostgreSQL + Redis (和 ci.yml 的 test job 对齐) ---
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -89,18 +91,16 @@ jobs:
     env:
       APP_ENV: test
       APP_DEBUG: "false"
-      DB_HOST: localhost
-      DB_PORT: 5432
-      DB_USER: rag_test
-      DB_PASSWORD: rag_test_pw
-      DB_NAME: rag_test
-      DB_URL: "postgresql+asyncpg://rag_test:rag_test_pw@localhost:5432/rag_test"
       DATABASE_URL: "postgresql+asyncpg://rag_test:rag_test_pw@localhost:5432/rag_test"
+      DATABASE_SYNC_URL: "postgresql+psycopg2://rag_test:rag_test_pw@localhost:5432/rag_test"
       REDIS_URL: "redis://localhost:6379/0"
       CELERY_BROKER_URL: "redis://localhost:6379/1"
       CELERY_RESULT_BACKEND: "redis://localhost:6379/2"
       LLM_PROVIDER: mock
-      JWT_SECRET_KEY: "ci-load-test-jwt-secret-12345"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      # 压测必须关限流: 注册/登录是匿名限流接口, 不关的话并发用户几秒后全是 429
+      RATE_LIMIT_ENABLED: "false"
 
     steps:
       - name: Checkout
@@ -110,134 +110,63 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
-          cache-dependency-path: backend/requirements.txt
-
-      - name: Install psycopg2 build deps (Ubuntu)
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libpq-dev gcc python3-dev
+          cache: pip
+          cache-dependency-path: backend/requirements-dev-linux.txt
 
       - name: Install Python dependencies
-        working-directory: ${{ env.WORKDIR }}
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install locust
+          pip install -r backend/requirements-dev-linux.txt
+
+      - name: Generate a secret key for this run
+        run: echo "SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex(32))')" >> "$GITHUB_ENV"
 
       - name: Wait for PostgreSQL
-        working-directory: ${{ env.WORKDIR }}
         run: |
-          for i in {1..15}; do
-            if pg_isready -h localhost -p 5432 -U rag_test >/dev/null 2>&1; then
-              echo "PostgreSQL ready"
-              exit 0
-            fi
-            echo "waiting postgres $i..."
-            sleep 2
-          done
-          echo "PostgreSQL not ready"
-          exit 1
-
-      - name: Create pgvector extension + init schema
-        working-directory: ${{ env.WORKDIR }}
-        run: |
-          PGPASSWORD=rag_test_pw psql -h localhost -U rag_test -d rag_test \
-            -c "CREATE EXTENSION IF NOT EXISTS vector;"
-          python -c "import alembic" || pip install alembic
-          alembic -c alembic.ini upgrade head || true
-
-      # ============================================================
-      #  启动 app（后台进程，locust 跑完后 kill）
-      # ============================================================
-      - name: Start uvicorn app (background)
-        working-directory: ${{ env.WORKDIR }}
-        run: |
-          nohup python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 \
-            > /tmp/uvicorn.log 2>&1 &
-          echo $! > /tmp/uvicorn.pid
-          # 等待 app 就绪（最多 30s）
           for i in {1..30}; do
-            if curl -s http://localhost:8000/health/liveness | grep -q '"status"'; then
-              echo "uvicorn ready"
-              exit 0
+            if pg_isready -h localhost -p 5432 -U rag_test >/dev/null 2>&1; then
+              echo "PostgreSQL ready"; exit 0
             fi
-            echo "waiting uvicorn $i..."
-            sleep 1
+            echo "waiting postgres $i..."; sleep 2
           done
-          echo "uvicorn not ready, tail of log:"
-          tail -50 /tmp/uvicorn.log
+          echo "PostgreSQL not ready"; exit 1
+
+      - name: Migrate database (alembic upgrade head)
+        working-directory: backend
+        run: alembic upgrade head
+
+      - name: Start app in the background
+        working-directory: backend
+        run: |
+          nohup python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 > /tmp/uvicorn.log 2>&1 &
+          echo $! > /tmp/uvicorn.pid
+          for i in {1..60}; do
+            if curl -sf http://localhost:8000/health/readiness > /dev/null; then
+              echo "app ready"; exit 0
+            fi
+            echo "waiting app $i..."; sleep 1
+          done
+          echo "app not ready, tail of log:"; tail -50 /tmp/uvicorn.log
           exit 1
 
-      - name: Prepare load test data (seed KB)
-        working-directory: ${{ env.WORKDIR }}
-        run: |
-          # 用一个简短的 Python 脚本建一个 KB + 1 篇文档，供 rag/chat 场景用
-          python -c "
-          import requests
-          # 注册一个 admin 用户
-          r = requests.post('http://localhost:8000/api/v1/auth/register', json={
-              'username': 'load_seed_admin',
-              'email': 'load_seed_admin@example.com',
-              'password': 'Test123456',
-              'confirm_password': 'Test123456',
-          })
-          print('register:', r.status_code)
-          r = requests.post('http://localhost:8000/api/v1/auth/login', json={
-              'username': 'load_seed_admin',
-              'password': 'Test123456',
-          })
-          token = r.json().get('access_token', '')
-          print('login:', r.status_code, 'token:', bool(token))
-          headers = {'Authorization': f'Bearer {token}'}
-          # 建 KB
-          r = requests.post('http://localhost:8000/api/v1/knowledge-bases', json={
-              'name': 'load_test_kb_1',
-              'description': '压测 KB',
-              'embedding_model': 'mock',
-              'chunk_size': 500,
-              'chunk_overlap': 50,
-              'is_public': True,
-          }, headers=headers)
-          print('create KB:', r.status_code, r.text[:200])
-          "
-        continue-on-error: true  # 数据准备失败不阻塞压测（health 场景不需要）
+      - name: Seed load test data
+        run: python test-platform/load/seed_data.py --host http://localhost:8000
 
-      # ============================================================
-      #  跑 locust
-      # ============================================================
-      - name: Run locust (${{ github.event.inputs.scenario }})
-        id: locust
-        working-directory: ${{ github.workspace }}/test-platform/load
+      - name: Run locust
+        working-directory: test-platform/load
+        env:
+          LOAD_HOST: http://localhost:8000
         run: |
-          SCENARIO="${{ github.event.inputs.scenario }}"
-          USERS="${{ github.event.inputs.users }}"
-          SPAWN_RATE="${{ github.event.inputs.spawn_rate }}"
-          RUN_TIME="${{ github.event.inputs.run_time }}"
-          TS=$(date +%Y%m%d_%H%M%S)
-          HTML_REPORT="$GITHUB_WORKSPACE/backend/reports/locust_${SCENARIO}_${TS}.html"
-          CSV_PREFIX="$GITHUB_WORKSPACE/backend/reports/locust_${SCENARIO}_${TS}"
           mkdir -p "$GITHUB_WORKSPACE/backend/reports"
-
-          echo "============================================================"
-          echo " locust 压测启动"
-          echo " 场景:      $SCENARIO"
-          echo " 并发用户:  $USERS"
-          echo " 启动速率:  $SPAWN_RATE/s"
-          echo " 持续时间:  $RUN_TIME"
-          echo " HTML 报告: $HTML_REPORT"
-          echo "============================================================"
+          TS=$(date +%Y%m%d_%H%M%S)
+          BASE="$GITHUB_WORKSPACE/backend/reports/locust_${SCENARIO}_${TS}"
+          echo "HTML_REPORT=${BASE}.html" >> "$GITHUB_ENV"
+          echo "CSV_BASE=${BASE}" >> "$GITHUB_ENV"
 
           TAG_ARGS=""
-          if [[ "$SCENARIO" != "mixed" ]]; then
-            TAG_ARGS="--tags $SCENARIO"
-          fi
+          if [ "$SCENARIO" != "mixed" ]; then TAG_ARGS="--tags $SCENARIO"; fi
 
-          # 把 HTML/CSV 路径写到 GITHUB_ENV 供后续 step 用
-          echo "HTML_REPORT=$HTML_REPORT" >> $GITHUB_ENV
-          echo "CSV_PREFIX=$CSV_PREFIX" >> $GITHUB_ENV
-
+          echo "scenario=$SCENARIO users=$USERS spawn_rate=$SPAWN_RATE run_time=$RUN_TIME"
           locust -f locustfile.py \
             --host http://localhost:8000 \
             --headless \
@@ -245,43 +174,35 @@ jobs:
             --spawn-rate "$SPAWN_RATE" \
             --run-time "$RUN_TIME" \
             $TAG_ARGS \
-            --html "$HTML_REPORT" \
-            --csv "$CSV_PREFIX"
+            --exit-code-on-error \
+            --html "${BASE}.html" \
+            --csv "${BASE}"
 
-      - name: Stop uvicorn
+      - name: Stop app and show its log tail
         if: always()
         run: |
-          if [[ -f /tmp/uvicorn.pid ]]; then
-            kill $(cat /tmp/uvicorn.pid) || true
-          fi
-          echo "=== uvicorn 日志末尾 ==="
+          if [ -f /tmp/uvicorn.pid ]; then kill "$(cat /tmp/uvicorn.pid)" || true; fi
+          echo "=== uvicorn log (last 30 lines) ==="
           tail -30 /tmp/uvicorn.log || true
 
-      - name: Upload locust HTML report
+      - name: Print locust stats
+        if: always()
+        run: |
+          if [ -f "${CSV_BASE}_stats.csv" ]; then
+            echo "=== stats ==="; cat "${CSV_BASE}_stats.csv"
+          fi
+          if [ -f "${CSV_BASE}_failures.csv" ]; then
+            echo "=== failures (first 40 lines) ==="; head -40 "${CSV_BASE}_failures.csv"
+          fi
+
+      - name: Upload locust report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: locust-report-${{ github.event.inputs.scenario }}-${{ github.run_id }}
+          name: locust-${{ github.event.inputs.scenario }}-${{ github.run_id }}
           path: |
             ${{ env.HTML_REPORT }}
-            ${{ env.CSV_PREFIX }}_stats.csv
-            ${{ env.CSV_PREFIX }}_failures.csv
-            ${{ env.CSV_PREFIX }}_stats_history.csv
+            ${{ env.CSV_BASE }}_stats.csv
+            ${{ env.CSV_BASE }}_failures.csv
+            ${{ env.CSV_BASE }}_stats_history.csv
           retention-days: 30
-
-      - name: Print summary
-        if: always()
-        run: |
-          echo "============================================================"
-          echo " 压测完成"
-          echo " 场景: ${{ github.event.inputs.scenario }}"
-          echo " 用户: ${{ github.event.inputs.users }}"
-          echo " 时长: ${{ github.event.inputs.run_time }}"
-          echo " HTML: ${{ env.HTML_REPORT }}"
-          echo " CSV:  ${{ env.CSV_PREFIX }}_stats.csv"
-          echo "============================================================"
-          # 打印统计 CSV
-          if [[ -f "${{ env.CSV_PREFIX }}_stats.csv" ]]; then
-            echo "=== stats.csv ==="
-            cat "${{ env.CSV_PREFIX }}_stats.csv"
-          fi

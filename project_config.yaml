@@ -55,12 +55,15 @@ plugins:
 
 # -------------------- pytest / 工具链默认参数（scripts 读取） --------------------
 pytest:
+  # 说明性的: 实际用例范围和默认排除项由 backend/pytest.ini 决定 (scripts 不传目录和 -m)
   paths:
     - "tests/unit"
     - "tests/integration"
     - "tests/api"
     - "tests/phases"
-  exclude_marks: ["load", "slow"]
+    - "tests/evaluation"
+    - "tests/golden"
+  exclude_marks: ["load", "slow", "fuzz", "demo"]
   report_dir: "reports"
   htmlcov_dir: "htmlcov"
   maxfail: 5

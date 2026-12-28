@@ -1,328 +1,352 @@
-"""RAG 评估模块 — RAGEvaluator
+"""检索质量评估: recall@k / MRR / nDCG, 以及拒答率
 
-设计:
-1. 评估 RAG 检索质量: 召回率、准确率、MRR、延迟
-2. 评估生成质量: 关键词命中率、答案相关性
-3. 支持批量评估, 输出结构化报告
-4. 与 RetrievalService 和 LLMService 集成
+    python -m app.cli eval                      # 用当前 embedding 跑 evaluation/retrieval_eval.yaml
+    python -m app.cli eval --json report.json   # 同时把结果写成 JSON
+    python -m app.cli eval --provider hash      # 临时换一个 embedding 对比
 
-评估指标:
-  - Recall@K:    前 K 个结果中包含正确文档的比例
-  - Precision@K: 前 K 个结果中正确文档的占比
-  - MRR:         平均倒数排名 (Mean Reciprocal Rank)
-  - Latency:     检索/生成延迟 (ms)
-  - Keyword Hit: LLM 答案中包含预期关键词的比例
+评估集 (evaluation/retrieval_eval.yaml) 里每条有答案的查询只对应一篇期望文档:
+    recall@k   期望文档出现在前 k 个结果里的查询比例
+    MRR        期望文档名次的倒数的平均值 (第一名 1, 第二名 0.5, 没出现 0)
+    nDCG@k     期望文档在第 i 位贡献 1 / log2(i + 1), 再除以理想值 (它排在第一位时的值)
+    拒答率      「没有答案」的查询里一个结果都没返回的比例 —— 返回了结果就是误报
+    误答率      有答案的查询里一个结果都没返回的比例 (该答的没答上)
 
-使用:
-    evaluator = RAGEvaluator(db)
-    report = await evaluator.evaluate(
-        kb_id=1,
-        test_cases=[
-            {"query": "什么是RAG", "expected_keywords": ["检索", "生成"], "expected_doc_ids": [1]},
-        ],
-    )
+指标按语言 (查询里有没有中文) 和查询类型 (keyword / paraphrase / none) 分组统计, 再给总体。
+另外给出几组分数分布 (相关结果的最低分、无关结果的最高分), 用来标定 RAG_MIN_SCORE。
+
+tests/evaluation/test_retrieval_quality.py 拿这里的指标和评估集里的 thresholds 比对, 低于下限就失败。
 """
 
 from __future__ import annotations
 
-import time
-import asyncio
-from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, field
+import json
+import math
+import re
 
-from app.core.logging import logger
-from app.services.retrieval_service import RetrievalService
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
-@dataclass
-class TestCase:
-    """评估测试用例"""
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_DATASET_PATH = BACKEND_DIR / "evaluation" / "retrieval_eval.yaml"
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_QUERY_TYPES = ("keyword", "paraphrase", "none")
+_RANK_KS = (1, 3, 5)
+
+
+# ============================================================
+#  评估集
+# ============================================================
+
+
+@dataclass(frozen=True)
+class EvalQuery:
+    """一条评估查询"""
+
     query: str
-    expected_keywords: List[str] = field(default_factory=list)
-    expected_doc_ids: List[int] = field(default_factory=list)
-    expected_source: str = ""  # 预期文件名
-    description: str = ""
+    expected: Optional[str]  # 期望被检索到的文档文件名; 没有答案的查询是 None
+    type: str  # keyword / paraphrase / none
+
+    @property
+    def language(self) -> str:
+        return "zh" if _CJK_RE.search(self.query) else "en"
+
+    @property
+    def answerable(self) -> bool:
+        return self.expected is not None
 
 
-@dataclass
-class QueryResult:
-    """单条查询评估结果"""
-    query: str
-    retrieved_chunks: List[Dict[str, Any]] = field(default_factory=list)
-    retrieved_doc_ids: List[int] = field(default_factory=list)
-    llm_answer: str = ""
-    keyword_hits: List[str] = field(default_factory=list)
-    keyword_hit_rate: float = 0.0
-    recall_at_k: float = 0.0
-    precision_at_k: float = 0.0
-    mrr: float = 0.0  # Mean Reciprocal Rank
-    retrieval_latency_ms: int = 0
-    llm_latency_ms: int = 0
-    total_latency_ms: int = 0
+@dataclass(frozen=True)
+class EvalDataset:
+    documents: Dict[str, str]  # 文件名 -> 正文
+    queries: List[EvalQuery]
+    thresholds: Dict[str, Dict[str, float]]  # embedding provider -> 指标下限
+    source: Path
 
 
-@dataclass
-class EvaluationReport:
-    """评估报告"""
-    total_queries: int = 0
-    successful_queries: int = 0
-    failed_queries: int = 0
-
-    # 检索质量
-    avg_recall_at_k: float = 0.0
-    avg_precision_at_k: float = 0.0
-    avg_mrr: float = 0.0
-    avg_retrieval_latency_ms: float = 0.0
-
-    # 生成质量
-    avg_keyword_hit_rate: float = 0.0
-    avg_llm_latency_ms: float = 0.0
-
-    # 总延迟
-    avg_total_latency_ms: float = 0.0
-
-    # 详情
-    details: List[Dict[str, Any]] = field(default_factory=list)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "total_queries": self.total_queries,
-            "successful_queries": self.successful_queries,
-            "failed_queries": self.failed_queries,
-            "avg_recall_at_k": round(self.avg_recall_at_k, 4),
-            "avg_precision_at_k": round(self.avg_precision_at_k, 4),
-            "avg_mrr": round(self.avg_mrr, 4),
-            "avg_retrieval_latency_ms": round(self.avg_retrieval_latency_ms, 1),
-            "avg_keyword_hit_rate": round(self.avg_keyword_hit_rate, 4),
-            "avg_llm_latency_ms": round(self.avg_llm_latency_ms, 1),
-            "avg_total_latency_ms": round(self.avg_total_latency_ms, 1),
-            "details": self.details,
-        }
-
-    def summary(self) -> str:
-        """生成可读的摘要"""
-        lines = [
-            f"RAG Evaluation Report",
-            f"  Queries: {self.successful_queries}/{self.total_queries} succeeded",
-            f"  --- Retrieval Quality ---",
-            f"  Recall@K:    {self.avg_recall_at_k:.4f}",
-            f"  Precision@K:  {self.avg_precision_at_k:.4f}",
-            f"  MRR:          {self.avg_mrr:.4f}",
-            f"  Retrieval Latency: {self.avg_retrieval_latency_ms:.1f}ms",
-            f"  --- Generation Quality ---",
-            f"  Keyword Hit Rate: {self.avg_keyword_hit_rate:.4f}",
-            f"  LLM Latency:       {self.avg_llm_latency_ms:.1f}ms",
-            f"  Total Latency:     {self.avg_total_latency_ms:.1f}ms",
-        ]
-        return "\n".join(lines)
+class EvalDatasetError(ValueError):
+    """评估集本身有问题 (期望的文档不存在 / 查询类型不认识)"""
 
 
-class RAGEvaluator:
-    """RAG 质量评估器
+def load_dataset(path: Optional[Path] = None) -> EvalDataset:
+    """读取评估集并校验它的自洽性"""
+    source = Path(path) if path else DEFAULT_DATASET_PATH
+    try:
+        import yaml  # type: ignore
+    except ImportError as e:  # pragma: no cover - 开发依赖里带着 PyYAML
+        raise EvalDatasetError("读取评估集需要 PyYAML: pip install pyyaml") from e
+    raw = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
 
-    评估流程:
-    1. 对每个测试用例执行检索
-    2. 计算检索质量指标 (Recall, Precision, MRR)
-    3. (可选) 调用 LLM 生成回答, 评估关键词命中率
-    4. 汇总输出评估报告
+    documents: Dict[str, str] = {}
+    for item in raw.get("documents") or []:
+        name = (item or {}).get("filename")
+        content = (item or {}).get("content")
+        if not name or not str(content).strip():
+            raise EvalDatasetError("评估集里有没有文件名或正文的文档: %r" % (item,))
+        if name in documents:
+            raise EvalDatasetError("评估集里文件名重复: %s" % name)
+        documents[name] = " ".join(str(content).split())
+
+    queries: List[EvalQuery] = []
+    seen_queries = set()
+    for item in raw.get("queries") or []:
+        query = " ".join(str((item or {}).get("query") or "").split())
+        expected = (item or {}).get("expected")
+        query_type = (item or {}).get("type") or "none"
+        if not query:
+            raise EvalDatasetError("评估集里有空的查询: %r" % (item,))
+        if query in seen_queries:
+            raise EvalDatasetError("评估集里查询重复: %s" % query)
+        if query_type not in _QUERY_TYPES:
+            raise EvalDatasetError("查询类型只能是 %s, 实际是 %r (%s)" % ("/".join(_QUERY_TYPES), query_type, query))
+        if query_type == "none":
+            expected = None
+        elif expected not in documents:
+            raise EvalDatasetError("查询 %r 期望的文档 %r 不在评估集里" % (query, expected))
+        if query_type != "none" and expected is None:
+            raise EvalDatasetError("查询 %r 有类型 %s 却没有 expected" % (query, query_type))
+        seen_queries.add(query)
+        queries.append(EvalQuery(query=query, expected=expected, type=query_type))
+
+    thresholds = {str(k): dict(v or {}) for k, v in (raw.get("thresholds") or {}).items()}
+    if not documents or not queries:
+        raise EvalDatasetError("评估集 %s 里没有文档或没有查询" % source)
+    return EvalDataset(documents=documents, queries=queries, thresholds=thresholds, source=source)
+
+
+# ============================================================
+#  指标
+# ============================================================
+
+
+def rank_metrics(ranked: Sequence[str], expected: Optional[str], ks: Sequence[int] = _RANK_KS) -> Dict[str, float]:
+    """一条查询的排序指标。ranked 是按名次排好的文档文件名"""
+    result: Dict[str, float] = {}
+    position = None
+    for index, name in enumerate(ranked, start=1):
+        if name == expected:
+            position = index
+            break
+    for k in ks:
+        result["recall_at_%d" % k] = float(position is not None and position <= k)
+    result["mrr"] = 1.0 / position if position else 0.0
+    # nDCG@5 只看前 5 个位置; 期望文档排在更后面和没出现一样是 0
+    result["ndcg_at_5"] = 1.0 / math.log2(position + 1) if position is not None and position <= 5 else 0.0
+    return result
+
+
+def _mean(values: Sequence[float]) -> float:
+    return round(sum(values) / len(values), 4) if values else 0.0
+
+
+def _rate_metrics(cases: Iterable[Tuple[EvalQuery, Sequence[str], Sequence[float]]]) -> Dict[str, Any]:
+    """一组有答案的查询的召回类指标"""
+    cases = list(cases)
+    per_query = [rank_metrics(ranked, case.expected) for case, ranked, _scores in cases]
+    metrics: Dict[str, Any] = {"count": len(cases)}
+    for key in ("recall_at_1", "recall_at_3", "recall_at_5", "mrr", "ndcg_at_5"):
+        metrics[key] = _mean([m[key] for m in per_query])
+    metrics["no_result_rate"] = _mean([1.0 if not ranked else 0.0 for _case, ranked, _scores in cases])
+    return metrics
+
+
+def summarize(
+    outcomes: Sequence[Tuple[EvalQuery, Sequence[str], Sequence[float]]], provider: str = ""
+) -> Dict[str, Any]:
+    """把所有查询的结果汇总成指标
+
+    Args:
+        outcomes: (查询, 按名次排好的文档名, 对应的向量相似度) —— 只对实际返回的结果
+        provider: 参与评估的 embedding provider 名 (写进报告)
     """
+    answerable = [item for item in outcomes if item[0].answerable]
+    unanswerable = [item for item in outcomes if not item[0].answerable]
 
-    def __init__(self, db, use_llm: bool = False):
-        """
-        Args:
-            db: 异步数据库会话
-            use_llm: 是否调用 LLM 生成回答 (默认 False, 仅评估检索)
-        """
-        self.db = db
-        self.use_llm = use_llm
-        self.retrieval_service = RetrievalService(db)
+    summary: Dict[str, Any] = {
+        "provider": provider,
+        "queries": len(outcomes),
+        "answerable": len(answerable),
+        "unanswerable": len(unanswerable),
+        "overall": _rate_metrics(answerable),
+    }
+    for language in ("zh", "en"):
+        summary[language] = _rate_metrics([item for item in answerable if item[0].language == language])
+    for query_type in ("keyword", "paraphrase"):
+        summary[query_type] = _rate_metrics([item for item in answerable if item[0].type == query_type])
 
-    async def evaluate(
-        self,
-        kb_id: int,
-        test_cases: List[TestCase],
-        top_k: int = 5,
-        user_id: Optional[int] = None,
-    ) -> EvaluationReport:
-        """执行批量评估
+    refused = [1.0 if not ranked else 0.0 for _case, ranked, _scores in unanswerable]
+    summary["refusal"] = {
+        "count": len(unanswerable),
+        "refusal_rate": _mean(refused),
+        "false_answer_rate": _mean([1.0 - value for value in refused]),
+    }
 
-        Args:
-            kb_id: 知识库 ID
-            test_cases: 测试用例列表
-            top_k: 检索返回数量
-            user_id: 用户 ID (权限检查)
+    # 分数分布: 用来标定相关性下限
+    top_of_correct = [
+        scores[0] for case, ranked, scores in answerable if ranked and ranked[0] == case.expected and scores
+    ]
+    top_of_missed = [
+        scores[0] for case, ranked, scores in answerable if ranked and ranked[0] != case.expected and scores
+    ]
+    top_of_none = [scores[0] for case, ranked, scores in unanswerable if ranked and scores]
+    summary["scores"] = {
+        "min_top_score_when_correct": round(min(top_of_correct), 4) if top_of_correct else None,
+        "max_top_score_when_wrong": round(max(top_of_missed), 4) if top_of_missed else None,
+        "max_top_score_on_unanswerable": round(max(top_of_none), 4) if top_of_none else None,
+    }
+    return summary
 
-        Returns:
-            评估报告
-        """
-        report = EvaluationReport(total_queries=len(test_cases))
-        all_results: List[QueryResult] = []
 
-        for i, tc in enumerate(test_cases, 1):
-            logger.info("Evaluating query %d/%d: %s", i, len(test_cases), tc.query[:50])
+def flatten_metrics(summary: Dict[str, Any]) -> Dict[str, float]:
+    """把报告压成「指标名 -> 值」, 名字和评估集 thresholds 里写的一致"""
+    flat: Dict[str, float] = {}
+    for group in ("overall", "zh", "en", "keyword", "paraphrase"):
+        for key, value in (summary.get(group) or {}).items():
+            if key == "count":
+                continue
+            flat[key if group == "overall" else "%s_%s" % (group, key)] = value
+    flat.update({key: value for key, value in (summary.get("refusal") or {}).items() if key != "count"})
+    return flat
 
-            result = await self._evaluate_single(
-                kb_id=kb_id,
-                test_case=tc,
-                top_k=top_k,
-                user_id=user_id,
+
+def check_thresholds(summary: Dict[str, Any], thresholds: Dict[str, float]) -> List[str]:
+    """哪些指标低于下限。返回问题描述的列表 (空 = 通过)"""
+    flat = flatten_metrics(summary)
+    problems = []
+    for key, minimum in thresholds.items():
+        if key not in flat:
+            problems.append("评估集 thresholds 里有不认识的指标 %r (可用: %s)" % (key, ", ".join(sorted(flat))))
+        elif flat[key] < float(minimum):
+            problems.append("%s = %.4f, 低于下限 %.4f" % (key, flat[key], float(minimum)))
+    return problems
+
+
+def format_report(summary: Dict[str, Any]) -> str:
+    """给人看的报告"""
+    lines = [
+        "embedding provider : %s" % (summary["provider"] or "(未指定)"),
+        "queries            : %d (有答案 %d, 没答案 %d)"
+        % (summary["queries"], summary["answerable"], summary["unanswerable"]),
+    ]
+    rows = [
+        ("总体", "overall"),
+        ("中文查询", "zh"),
+        ("英文查询", "en"),
+        ("关键词查询", "keyword"),
+        ("换种说法", "paraphrase"),
+    ]
+    lines.append("")
+    lines.append(
+        "%-12s %6s %10s %10s %10s %8s %8s %10s"
+        % ("", "数量", "recall@1", "recall@3", "recall@5", "MRR", "nDCG@5", "没答上")
+    )
+    for title, key in rows:
+        metrics = summary.get(key) or {}
+        lines.append(
+            "%-12s %6d %10.3f %10.3f %10.3f %8.3f %8.3f %10.1f%%"
+            % (
+                title,
+                metrics.get("count", 0),
+                metrics.get("recall_at_1", 0.0),
+                metrics.get("recall_at_3", 0.0),
+                metrics.get("recall_at_5", 0.0),
+                metrics.get("mrr", 0.0),
+                metrics.get("ndcg_at_5", 0.0),
+                100.0 * metrics.get("no_result_rate", 0.0),
             )
-            all_results.append(result)
+        )
+    refusal = summary.get("refusal") or {}
+    lines.append("")
+    lines.append(
+        "没有答案的查询    : 拒答率 %.1f%% (误报 %.1f%%, %d 条)"
+        % (
+            100.0 * refusal.get("refusal_rate", 0.0),
+            100.0 * refusal.get("false_answer_rate", 0.0),
+            refusal.get("count", 0),
+        )
+    )
+    scores = summary.get("scores") or {}
 
-            if result.retrieved_chunks:
-                report.successful_queries += 1
-            else:
-                report.failed_queries += 1
+    def score_text(value: Optional[float]) -> str:
+        return "%.4f" % value if value is not None else "—"
 
-        # 汇总指标
-        successful = [r for r in all_results if r.retrieved_chunks]
-        if successful:
-            report.avg_recall_at_k = sum(r.recall_at_k for r in successful) / len(successful)
-            report.avg_precision_at_k = sum(r.precision_at_k for r in successful) / len(successful)
-            report.avg_mrr = sum(r.mrr for r in successful) / len(successful)
-            report.avg_retrieval_latency_ms = sum(r.retrieval_latency_ms for r in successful) / len(successful)
-            report.avg_keyword_hit_rate = sum(r.keyword_hit_rate for r in successful) / len(successful)
-            report.avg_llm_latency_ms = sum(r.llm_latency_ms for r in successful) / len(successful)
-            report.avg_total_latency_ms = sum(r.total_latency_ms for r in successful) / len(successful)
+    lines.append(
+        "分数分布          : 答对时最低 %s / 答错时最高 %s / 无关查询最高 %s  (相关性下限应落在「答对最低」和「答错/无关最高」之间)"
+        % (
+            score_text(scores.get("min_top_score_when_correct")),
+            score_text(scores.get("max_top_score_when_wrong")),
+            score_text(scores.get("max_top_score_on_unanswerable")),
+        )
+    )
+    return "\n".join(lines)
 
-        # 详情
-        for r in all_results:
-            report.details.append({
-                "query": r.query,
-                "retrieved_count": len(r.retrieved_chunks),
-                "retrieved_doc_ids": r.retrieved_doc_ids,
-                "keyword_hits": r.keyword_hits,
-                "keyword_hit_rate": round(r.keyword_hit_rate, 4),
-                "recall_at_k": round(r.recall_at_k, 4),
-                "precision_at_k": round(r.precision_at_k, 4),
-                "mrr": round(r.mrr, 4),
-                "retrieval_latency_ms": r.retrieval_latency_ms,
-                "llm_latency_ms": r.llm_latency_ms,
-                "total_latency_ms": r.total_latency_ms,
-            })
 
-        return report
+# ============================================================
+#  跑评估
+# ============================================================
 
-    async def _evaluate_single(
-        self,
-        kb_id: int,
-        test_case: TestCase,
-        top_k: int,
-        user_id: Optional[int],
-    ) -> QueryResult:
-        """评估单个查询"""
-        result = QueryResult(query=test_case.query)
-        total_start = time.time()
 
-        # 1. 检索
-        retrieval_start = time.time()
-        try:
-            hits = await self.retrieval_service.search(
-                kb_id=kb_id,
-                query_text=test_case.query,
-                user_id=user_id,
-                top_k=top_k,
-                enable_rerank=True,
-            )
-        except Exception as e:
-            logger.error("Retrieval failed for query '%s': %s", test_case.query[:50], str(e))
-            hits = []
+async def evaluate_retrieval(
+    db,
+    kb_id: int,
+    dataset: EvalDataset,
+    user_id: Optional[int] = None,
+    top_k: int = 5,
+    min_score: Optional[float] = None,
+) -> Tuple[Dict[str, Any], List[Tuple[EvalQuery, List[str], List[float]]]]:
+    """对评估集里的每条查询跑一次真实的检索 (RetrievalService.search), 返回 (指标报告, 每条查询的结果)
 
-        result.retrieval_latency_ms = int((time.time() - retrieval_start) * 1000)
+    min_score 用默认值 None: 评估的是用户实际会拿到的结果, 包括相关性下限的过滤。
+    """
+    from app.services.retrieval_service import RetrievalService
 
-        # 转换结果
-        for hit in hits:
-            chunk_data = {
-                "chunk_id": hit.chunk_id,
-                "document_id": hit.document_id,
-                "content": hit.content[:200],
-                "final_score": hit.final_score,
-                "document_filename": hit.document_filename,
-            }
-            result.retrieved_chunks.append(chunk_data)
-            if hit.document_id not in result.retrieved_doc_ids:
-                result.retrieved_doc_ids.append(hit.document_id)
+    retriever = RetrievalService(db)
+    outcomes: List[Tuple[EvalQuery, List[str], List[float]]] = []
+    for case in dataset.queries:
+        hits = await retriever.search(kb_id, case.query, user_id=user_id, top_k=top_k, min_score=min_score)
+        outcomes.append((case, [hit.document_filename for hit in hits], [hit.vector_score for hit in hits]))
+    summary = summarize(outcomes, provider=retriever.embedding.provider_name)
+    summary["min_score_applied"] = retriever._threshold(min_score)
+    return summary, outcomes
 
-        # 2. 计算检索质量指标
-        if test_case.expected_doc_ids:
-            expected_set = set(test_case.expected_doc_ids)
-            retrieved_set = set(result.retrieved_doc_ids)
 
-            # Recall@K: 正确文档被检索到的比例
-            if expected_set:
-                hits_count = len(expected_set & retrieved_set)
-                result.recall_at_k = hits_count / len(expected_set)
-
-            # Precision@K: 检索结果中正确文档的占比
-            if retrieved_set:
-                result.precision_at_k = len(expected_set & retrieved_set) / len(retrieved_set)
-
-            # MRR: 第一个正确文档的倒数排名
-            for rank, doc_id in enumerate(result.retrieved_doc_ids, 1):
-                if doc_id in expected_set:
-                    result.mrr = 1.0 / rank
-                    break
-
-        # 也检查文件名匹配
-        if test_case.expected_source:
-            for rank, hit in enumerate(hits, 1):
-                if test_case.expected_source.lower() in (hit.document_filename or "").lower():
-                    if result.mrr == 0:
-                        result.mrr = 1.0 / rank
-                    result.recall_at_k = max(result.recall_at_k, 1.0)
-                    break
-
-        # 3. (可选) LLM 生成 + 关键词命中率
-        if self.use_llm and hits:
-            llm_start = time.time()
-            try:
-                from app.processors import LLMService
-                from app.processors.llm.llm_service import ChatMessage
-
-                llm = LLMService()
-                context = "\n\n".join([hit.content[:500] for hit in hits[:3]])
-
-                messages = [
-                    ChatMessage(role="system", content="你是一个知识库问答助手。根据以下检索到的上下文回答用户问题。"),
-                    ChatMessage(role="user", content=f"上下文:\n{context}\n\n问题: {test_case.query}"),
-                ]
-
-                chat_result = await asyncio.to_thread(llm.chat, messages)
-                result.llm_answer = chat_result.content
-                result.llm_latency_ms = int((time.time() - llm_start) * 1000)
-
-                # 关键词命中率
-                if test_case.expected_keywords:
-                    answer_lower = result.llm_answer.lower()
-                    hits_kw = [
-                        kw for kw in test_case.expected_keywords
-                        if kw.lower() in answer_lower
-                    ]
-                    result.keyword_hits = hits_kw
-                    result.keyword_hit_rate = len(hits_kw) / len(test_case.expected_keywords)
-
-            except Exception as e:
-                logger.warning("LLM evaluation failed: %s", str(e))
-                result.llm_latency_ms = int((time.time() - llm_start) * 1000)
-
-        # 如果不使用 LLM, 仍然评估关键词在检索内容中的命中率
-        elif test_case.expected_keywords and hits:
-            all_content = " ".join([hit.content for hit in hits]).lower()
-            hits_kw = [
-                kw for kw in test_case.expected_keywords
-                if kw.lower() in all_content
-            ]
-            result.keyword_hits = hits_kw
-            result.keyword_hit_rate = len(hits_kw) / len(test_case.expected_keywords)
-
-        result.total_latency_ms = int((time.time() - total_start) * 1000)
-
-        return result
+def report_to_json(
+    summary: Dict[str, Any], outcomes: Sequence[Tuple[EvalQuery, Sequence[str], Sequence[float]]]
+) -> str:
+    """完整结果 (指标 + 每条查询) 的 JSON 文本, 给 CI 或人工对比用"""
+    return json.dumps(
+        {
+            "summary": summary,
+            "queries": [
+                {
+                    "query": case.query,
+                    "expected": case.expected,
+                    "type": case.type,
+                    "language": case.language,
+                    "returned": list(ranked),
+                    "scores": [round(score, 4) for score in scores],
+                }
+                for case, ranked, scores in outcomes
+            ],
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 __all__ = [
-    "TestCase",
-    "QueryResult",
-    "EvaluationReport",
-    "RAGEvaluator",
+    "EvalQuery",
+    "EvalDataset",
+    "EvalDatasetError",
+    "DEFAULT_DATASET_PATH",
+    "load_dataset",
+    "rank_metrics",
+    "summarize",
+    "flatten_metrics",
+    "check_thresholds",
+    "format_report",
+    "evaluate_retrieval",
+    "report_to_json",
 ]

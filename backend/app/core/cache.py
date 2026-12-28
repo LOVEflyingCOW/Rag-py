@@ -21,12 +21,14 @@ L1 缓存说明:
 
 from __future__ import annotations
 
-import json
-import hashlib
-import time
 import asyncio
+import contextlib
+import hashlib
+import json
+import time
+
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 from app.core.logging import logger
 from app.core.redis import get_redis_client, is_redis_available
@@ -47,6 +49,7 @@ _L1_TTL_DEFAULT = 60  # 本地缓存默认 TTL (秒), 比 L2 短以保持一致�
 # ============================================================
 #  L1 本地 LRU 缓存
 # ============================================================
+
 
 class _L1Cache:
     """线程安全的 L1 本地 LRU 缓存
@@ -111,10 +114,7 @@ class _L1Cache:
         """清理所有过期条目"""
         now = time.time()
         async with self._lock:
-            expired_keys = [
-                k for k, (_, expire_at) in self._store.items()
-                if now > expire_at
-            ]
+            expired_keys = [k for k, (_, expire_at) in self._store.items() if now > expire_at]
             for k in expired_keys:
                 del self._store[k]
             return len(expired_keys)
@@ -127,6 +127,7 @@ _l1_cache = _L1Cache()
 # ============================================================
 #  L2 Redis 缓存
 # ============================================================
+
 
 async def _get_l2(key: str) -> Optional[str]:
     """从 Redis (L2) 获取缓存值"""
@@ -161,15 +162,14 @@ async def _delete_l2(key: str) -> None:
     redis = get_redis_client()
     if redis is None:
         return
-    try:
+    with contextlib.suppress(Exception):
         await redis.delete(key)
-    except Exception:
-        pass
 
 
 # ============================================================
 #  L1 + L2 多级缓存: 读取 / 写入 / 失效
 # ============================================================
+
 
 async def _get_cache(key: str) -> Optional[str]:
     """从多级缓存获取: L1 → L2
@@ -211,6 +211,7 @@ async def _delete_cache(key: str) -> None:
 #  缓存击穿防护 (互斥锁)
 # ============================================================
 
+
 async def _get_or_acquire_lock(key: str, lock_ttl: int = 10) -> bool:
     """尝试获取互斥锁 (Redis SET NX), 防止缓存击穿
 
@@ -241,15 +242,14 @@ async def _release_lock(key: str) -> None:
     if redis is None:
         return
     lock_key = f"lock:{key}"
-    try:
+    with contextlib.suppress(Exception):
         await redis.delete(lock_key)
-    except Exception:
-        pass
 
 
 # ============================================================
 #  通用缓存装饰器 (多级缓存 + 击穿防护)
 # ============================================================
+
 
 async def cached_get(
     cache_key: str,
@@ -327,6 +327,7 @@ async def invalidate_cache(cache_key: str) -> None:
 #  知识库缓存 (热点)
 # ============================================================
 
+
 async def invalidate_kb_cache(kb_id: int) -> None:
     """失效知识库缓存 (更新/删除后调用)"""
     key = f"{_KB_PREFIX}{kb_id}"
@@ -336,6 +337,7 @@ async def invalidate_kb_cache(kb_id: int) -> None:
 # ============================================================
 #  用户权限缓存
 # ============================================================
+
 
 async def get_user_perm_cached(
     user_id: int,
@@ -355,6 +357,7 @@ async def invalidate_user_perm_cache(user_id: int) -> None:
 # ============================================================
 #  Embedding 向量缓存 (避免重复 API 调用)
 # ============================================================
+
 
 async def get_embed_cached(
     text: str,
@@ -433,6 +436,7 @@ async def clear_embed_cache() -> None:
 # ============================================================
 #  L1 缓存管理接口
 # ============================================================
+
 
 def get_l1_stats() -> dict:
     """获取 L1 本地缓存统计信息"""

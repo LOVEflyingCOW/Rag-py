@@ -1,43 +1,65 @@
-"""限流中间件 — 滑动窗口算法 (Redis ZSET + Lua 原子操作)
+"""限流中间件 — 滑动窗口 (Redis ZSET + Lua 原子操作; Redis 不可用时降级到进程内存)
 
-策略:
-- 匿名用户: 30 req/min
-- 已认证用户: 120 req/min
-- 管理员: 600 req/min
+策略 (阈值都可以用环境变量改):
+- 匿名请求:       RATE_LIMIT_ANONYMOUS        默认 30 次 / 分钟
+- 已登录请求:     RATE_LIMIT_AUTHENTICATED    默认 120 次 / 分钟
+- 管理员请求:     RATE_LIMIT_ADMIN            默认 600 次 / 分钟
+- 全部:           RATE_LIMIT_WINDOW_SECONDS   默认 60
 
-Phase 3: Redis 分布式限流, 多实例共享计数.
-Redis 不可用时自动降级到内存模式.
+哪些请求算「已登录」: 带了一个能通过签名和有效期校验的 access token。
+    - 按用户分桶 (不是按令牌字符串分桶): 以前不校验令牌、按令牌哈希分桶,
+      每个请求随便换一个长字符串就能拿到一个新桶, 限流等于没有。
+    - 校验不过的令牌一律按匿名处理 (和客户端 IP 共用一个桶)。
+
+哪些路径不限流: 首页、文档、/health 前缀下的所有探针。
+    - 健康探针是 Kubernetes 按固定频率轮询的, 被限流返回 429 会被判定为故障并触发重启。
+    - 以前 /api/v1/embeddings* 也被豁免, 而那是一组不需要登录的接口。
+
+多进程部署注意: Redis 不可用时每个进程各有一份内存窗口, 实际额度是「阈值 x 进程数」。
+多 worker 部署请配置 Redis。
+
+压测 / 测试时用 RATE_LIMIT_ENABLED=false 整体关闭。
 """
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
-import threading
-import hashlib
+
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
-from fastapi import Request, Response
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app.core.client_ip import get_client_ip
+from app.core.config import settings
 from app.core.logging import logger
 from app.core.redis import get_redis_client, is_redis_available
+from app.core.security import decode_token
 
 
-# 限流配置
-RATE_LIMITS = {
-    "anonymous": {"limit": 30, "window": 60},
-    "authenticated": {"limit": 120, "window": 60},
-    "admin": {"limit": 600, "window": 60},
-}
-
-# 不需要限流的路径
-EXEMPT_PATHS = {"/", "/health", "/docs", "/openapi.json", "/redoc"}
+# 不需要限流的路径 (精确匹配) 和前缀
+EXEMPT_PATHS = {"/", "/docs", "/openapi.json", "/redoc"}
+EXEMPT_PREFIXES = ("/health",)
 
 # Redis key 前缀
 _REDIS_PREFIX = "ratelimit:"
+
+
+def is_exempt(path: str) -> bool:
+    return path in EXEMPT_PATHS or any(path == p or path.startswith(p + "/") for p in EXEMPT_PREFIXES)
+
+
+def rate_limits() -> Dict[str, Dict[str, int]]:
+    """当前的限流策略 {策略名: {"limit": n, "window": 秒}} (每次从配置读取, 便于运行时调整和测试)"""
+    return {
+        "anonymous": {"limit": settings.RATE_LIMIT_ANONYMOUS, "window": settings.RATE_LIMIT_WINDOW_SECONDS},
+        "authenticated": {"limit": settings.RATE_LIMIT_AUTHENTICATED, "window": settings.RATE_LIMIT_WINDOW_SECONDS},
+        "admin": {"limit": settings.RATE_LIMIT_ADMIN, "window": settings.RATE_LIMIT_WINDOW_SECONDS},
+    }
 
 
 # ============================================================
@@ -87,29 +109,51 @@ end
 #  内存降级限流器 (Redis 不可用时使用)
 # ============================================================
 
+
 class _MemoryRateLimiter:
     """内存滑动窗口限流器 (降级用)"""
+
+    # 每隔这么久清理一次「窗口里已经没有有效请求」的 key, 防止内存无限增长
+    SWEEP_INTERVAL = 30.0
 
     def __init__(self):
         self._windows: Dict[str, List[float]] = defaultdict(list)
         self._lock = threading.Lock()
+        self._last_sweep = time.monotonic()
 
     def check(self, key: str, limit: int, window: int = 60) -> Tuple[bool, int, float]:
         now = time.time()
         window_start = now - window
 
         with self._lock:
+            self._sweep_if_due(now)
             entries = self._windows[key]
             if entries and entries[0] <= window_start:
-                self._windows[key] = [t for t in entries if t > window_start]
+                entries = [t for t in entries if t > window_start]
+                if entries:
+                    self._windows[key] = entries
+                else:
+                    del self._windows[key]
 
-            current_count = len(self._windows[key])
+            current_count = len(entries)
             if current_count < limit:
                 self._windows[key].append(now)
                 remaining = limit - current_count - 1
                 return True, remaining, now + window
-            else:
-                return False, 0, self._windows[key][0] + window
+            return False, 0, entries[0] + window
+
+    def _sweep_if_due(self, now: float) -> None:
+        if time.monotonic() - self._last_sweep < self.SWEEP_INTERVAL:
+            return
+        self._last_sweep = time.monotonic()
+        for key in [
+            k for k, ts in self._windows.items() if not ts or ts[-1] <= now - settings.RATE_LIMIT_WINDOW_SECONDS
+        ]:
+            del self._windows[key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._windows.clear()
 
 
 # 全局内存限流器 (降级用)
@@ -139,7 +183,6 @@ async def _redis_check(key: str, limit: int, window: int) -> Tuple[bool, int, fl
     global _lua_sha
     redis = get_redis_client()
     if redis is None:
-        # 降级到内存
         return _memory_limiter.check(key, limit, window)
 
     redis_key = _REDIS_PREFIX + key
@@ -152,14 +195,19 @@ async def _redis_check(key: str, limit: int, window: int) -> Tuple[bool, int, fl
             result = await redis.evalsha(_lua_sha, 1, redis_key, str(now), str(window), str(limit), member)
         else:
             result = await redis.eval(_LUA_SLIDING_WINDOW, 1, redis_key, str(now), str(window), str(limit), member)
-
-        allowed = bool(result[0])
-        remaining = int(result[1])
-        reset_at = float(result[2])
-        return allowed, remaining, reset_at
-
+        return bool(result[0]), int(result[1]), float(result[2])
     except Exception as e:
-        # Redis 异常 → 降级到内存
+        if type(e).__name__ == "NoScriptError":
+            # Redis 重启 / SCRIPT FLUSH 之后脚本缓存是空的。这里不能降级到内存: 内存里的窗口会一直用到进程重启,
+            # 多 worker 部署下实际限额就变成了「阈值 x 进程数」。重新加载脚本, 这一次直接用 EVAL 重试。
+            await _load_lua_script()
+            try:
+                result = await redis.eval(_LUA_SLIDING_WINDOW, 1, redis_key, str(now), str(window), str(limit), member)
+                return bool(result[0]), int(result[1]), float(result[2])
+            except Exception as retry_error:
+                logger.warning("Redis rate limit retry failed, falling back to memory: %s", str(retry_error))
+                return _memory_limiter.check(key, limit, window)
+        # 其它 Redis 异常 → 降级到内存
         logger.warning("Redis rate limit failed, falling back to memory: %s", str(e))
         return _memory_limiter.check(key, limit, window)
 
@@ -167,50 +215,63 @@ async def _redis_check(key: str, limit: int, window: int) -> Tuple[bool, int, fl
 async def check_rate_limit(key: str, limit: int, window: int = 60) -> Tuple[bool, int, float]:
     """检查限流 — 自动选择 Redis 或内存模式
 
-    Returns: (allowed: bool, remaining: int, reset_at: float)
+    Returns:
+        (allowed, remaining, reset_at)
     """
     if is_redis_available():
         return await _redis_check(key, limit, window)
-    else:
-        return _memory_limiter.check(key, limit, window)
+    return _memory_limiter.check(key, limit, window)
 
 
-def _classify_user(request: Request) -> Tuple[str, str]:
-    """分类请求来源, 返回 (策略名, 限流 key)"""
+def classify_request(request: Request) -> Tuple[str, str]:
+    """判断一个请求适用哪条限流策略。返回 (策略名, 限流 key)。
+
+    只有能通过签名和有效期校验的 access token 才算「已登录」, 并按用户分桶;
+    其余 (没带令牌、令牌无效或过期) 一律匿名, 按客户端 IP 分桶。
+
+    管理员档位看的是 JWT 里的 roles 声明 (限流在所有数据库访问之前执行, 不查库): 它只影响限额大小,
+    不授予任何权限 —— 权限判断一律以数据库为准 (app.api.dependencies)。
+    """
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
-        token = auth_header[7:]
-        if len(token) >= 20:
-            fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
-            return "authenticated", f"t:{fp}"
+        payload = decode_token(auth_header[7:].strip())
+        if payload is not None and payload.get("type") == "access":
+            try:
+                user_id = int(payload["sub"])
+            except (KeyError, TypeError, ValueError):
+                user_id = None
+            if user_id is not None:
+                if "admin" in (payload.get("roles") or []):
+                    return "admin", "uid:%d" % user_id
+                return "authenticated", "uid:%d" % user_id
 
-    client_ip = request.client.host if request.client else "unknown"
-    return "anonymous", f"ip:{client_ip}"
+    return "anonymous", "ip:%s" % get_client_ip(request)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """API 限流中间件 (Redis 分布式 + 内存降级)"""
 
     async def dispatch(self, request: Request, call_next):
-        path = request.url.path
-
-        # 跳过不需要限流的路径
-        if path in EXEMPT_PATHS or path.startswith("/docs") or path.startswith("/api/v1/embeddings"):
+        if not settings.RATE_LIMIT_ENABLED:
             return await call_next(request)
 
-        # 分类用户 + 选择策略
-        policy_name, limit_key = _classify_user(request)
-        policy = RATE_LIMITS[policy_name]
+        path = request.url.path
+        if is_exempt(path):
+            return await call_next(request)
 
-        # 检查限流
-        allowed, remaining, reset_at = await check_rate_limit(
-            limit_key, policy["limit"], policy["window"]
-        )
+        policy_name, limit_key = classify_request(request)
+        policy = rate_limits()[policy_name]
+
+        allowed, remaining, reset_at = await check_rate_limit(limit_key, policy["limit"], policy["window"])
 
         if not allowed:
             logger.warning(
                 "Rate limit exceeded for %s (%s): %d/%d in %ds",
-                limit_key, policy_name, policy["limit"], policy["limit"], policy["window"],
+                limit_key,
+                policy_name,
+                policy["limit"],
+                policy["limit"],
+                policy["window"],
             )
             retry_after = max(1, int(reset_at - time.time()))
             return JSONResponse(
@@ -218,7 +279,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 content={
                     "success": False,
                     "error": {"code": "RATE_LIMIT_EXCEEDED", "message": "请求过于频繁，请稍后重试"},
-                    "detail": f"Rate limit: {policy['limit']} requests per {policy['window']}s",
+                    "detail": "Rate limit: %d requests per %ds" % (policy["limit"], policy["window"]),
                 },
                 headers={
                     "X-RateLimit-Limit": str(policy["limit"]),
@@ -230,7 +291,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
 
-        # 添加限流信息到响应头
         response.headers["X-RateLimit-Limit"] = str(policy["limit"])
         response.headers["X-RateLimit-Remaining"] = str(remaining)
         response.headers["X-RateLimit-Reset"] = str(int(reset_at))

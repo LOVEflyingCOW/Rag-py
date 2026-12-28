@@ -1,0 +1,213 @@
+# ============================================================
+#  RAG-PY 检索质量评估集
+#
+#  用途:
+#    - `python -m app.cli eval` 在当前 embedding 下跑一遍, 打印 recall@k / MRR / nDCG / 拒答率
+#    - tests/evaluation/test_retrieval_quality.py 用它做回归门禁: 指标低于 thresholds 就失败
+#    - 换 embedding 模型、改检索参数前后各跑一次, 对比指标
+#
+#  结构:
+#    documents   评估用的知识库 (每篇一个独立主题, 14 篇中文 + 10 篇英文, 每篇一段)
+#    queries     有答案的查询: expected = 应该被检索到的文档文件名
+#                没答案的查询: expected = null (知识库里没有相关内容, 正确行为是一个结果都不返回)
+#                type: keyword    和文档有明显共同的词
+#                      paraphrase 换种说法, 尽量不借用文档里的词 —— 只有认识语义的 embedding 才能命中
+#                      none       没有答案
+#    thresholds  回归门禁: 按 embedding provider 分别给下限 (指标低于它测试失败)
+#
+#  维护规则:
+#    - 每条有答案的查询只对应一篇文档, 且其它文档都不该回答它 (否则 recall 没法算)
+#    - 查询和期望文档用同一种语言 (跨语言检索是另一个能力, bge-small-zh-v1.5 不擅长)
+#    - 新增查询后重跑 `python -m app.cli eval`, 按实测更新 thresholds (不要凭感觉填)
+# ============================================================
+
+documents:
+  # ---------------- 中文 ----------------
+  - filename: refund_policy.txt
+    content: >-
+      退款政策：签收商品后三十天内可以申请退货退款，商品需保持未使用且包装完整。
+      退款将原路退回到下单时使用的支付账户，一般三到五个工作日到账。
+  - filename: annual_leave.txt
+    content: >-
+      全职员工入职满一年后每年享有五天带薪年假，之后每工作满一年增加一天，最多十五天。
+      年假需提前三个工作日在系统里申请，经主管审批后生效，当年未休完的年假可以结转到次年三月底。
+  - filename: expense.txt
+    content: >-
+      差旅报销需要在行程结束后三十天内提交，附上发票原件照片和审批单。
+      市内交通据实报销，住宿标准为一线城市每晚六百元、其他城市每晚四百元，超出部分自理。
+  - filename: vpn.txt
+    content: >-
+      远程办公需要先在 IT 门户提交 VPN 权限申请，由直属主管审批后开通。
+      账号开通后请安装公司指定的客户端，并使用双因素认证登录。
+  - filename: onboarding.txt
+    content: >-
+      新员工入职第一天由 HR 引导办理门禁卡和工位，IT 部门发放笔记本电脑并开通邮箱、企业微信等账号。
+      每位新人会配一名导师，帮助熟悉团队流程。试用期为期三个月。
+  - filename: password.txt
+    content: >-
+      员工每九十天需要更换一次域账号密码，密码长度不少于十二位并包含大小写字母、数字和符号。
+      忘记密码可以在自助服务平台通过绑定的手机号重置。
+  - filename: git_branch.txt
+    content: >-
+      代码分支命名使用 feature/工单号-简述 的格式，禁止直接向 main 分支推送。
+      合并请求至少需要两名同事评审通过，且流水线检查全部通过后才能合并。
+  - filename: test_coverage.txt
+    content: >-
+      服务端代码的单元测试覆盖率不得低于百分之七十，新增接口必须附带对应的测试用例。
+      覆盖率不达标的流水线会失败，不允许合并。
+  - filename: meeting.txt
+    content: >-
+      会议组织者需提前一天发出议程，会议默认时长三十分钟，超过一小时的会议需要说明原因。
+      会议结束前明确记录结论、负责人和截止日期，并发送给与会者。
+  - filename: cafeteria.txt
+    content: >-
+      公司食堂工作日早餐七点到九点，午餐十一点半到十三点半，晚餐十八点到十九点半。
+      下午茶和夜宵需要在前一天十七点前在小程序里报餐。
+  - filename: parking.txt
+    content: >-
+      地下停车场 B2、B3 层对员工开放，月卡费用为每月三百元，在行政系统申请后从工资中扣除。
+      访客车辆可停在地面停车场，两小时内免费。
+  - filename: business_trip.txt
+    content: >-
+      员工因公出差需提前三个工作日在系统提交出差申请，交通方式为飞机经济舱或高铁二等座。
+      出差期间的餐补为每天一百元，按自然日计算。
+  - filename: performance_review.txt
+    content: >-
+      绩效考核每半年进行一次，由直属主管结合目标完成情况和三百六十度反馈给出评级。
+      评级分为四档，与年终奖和晋升挂钩。对结果有异议可在公布后一周内申诉。
+  - filename: equipment.txt
+    content: >-
+      办公设备如显示器、人体工学椅、耳机等，在行政系统提交申请，由 IT 或行政在三个工作日内配送。
+      设备属于公司资产，离职时需归还。
+
+  # ---------------- 英文 ----------------
+  - filename: docker_cache.txt
+    content: >-
+      Docker build cache is invalidated whenever a command in the Dockerfile changes or a file copied by COPY changes.
+      Put rarely-changing layers first and install dependencies before copying source code to maximize cache hits.
+  - filename: ci_pipeline.txt
+    content: >-
+      The CI pipeline runs lint, unit tests and an integration suite against PostgreSQL on every pull request.
+      The integration job starts a disposable database container and applies migrations before running tests.
+  - filename: rate_limit.txt
+    content: >-
+      Rate limiting uses a sliding window stored in Redis. Each authenticated user gets a separate bucket keyed by user id,
+      while anonymous requests share a bucket per client IP. Requests over the limit receive HTTP 429.
+  - filename: pg_index.txt
+    content: >-
+      PostgreSQL can use a B-tree index for equality and range comparisons on indexed columns.
+      A partial index only covers rows matching a WHERE clause and is smaller and faster for queries that target that subset.
+  - filename: redis_cache.txt
+    content: >-
+      Cache entries in Redis are written with a TTL of ten minutes and refreshed by a background job.
+      When Redis is unavailable the service falls back to reading from the database, which is slower but correct.
+  - filename: code_review.txt
+    content: >-
+      Code review comments should be constructive and reference specific lines. Reviewers are expected to respond within one business day.
+      Nitpicks about style are handled by the formatter and should not block approval.
+  - filename: release_process.txt
+    content: >-
+      Releases follow semantic versioning: a breaking change bumps the major version, a new feature bumps the minor version,
+      and a bug fix bumps the patch version. Every release gets a changelog entry and a Git tag.
+  - filename: logging_levels.txt
+    content: >-
+      Services emit structured JSON logs with a trace id, a severity level and a message. Use debug for internal details,
+      info for normal events, warning for recoverable problems and error for failures that need attention.
+  - filename: schema_migration.txt
+    content: >-
+      Schema migrations follow the expand-and-contract pattern: first add the new column and backfill it, deploy the code that uses it,
+      and only in a later release drop the old column. This avoids downtime and allows rollbacks.
+  - filename: security_incident.txt
+    content: >-
+      Security incidents must be reported to the security team within one hour of discovery through the incident hotline.
+      Do not delete logs or restart affected hosts before the incident responders arrive.
+
+queries:
+  # ---------------- 中文 · 关键词 ----------------
+  - { query: 退款政策是什么？多久能到账, expected: refund_policy.txt, type: keyword }
+  - { query: 年假有几天，今年没休完怎么办, expected: annual_leave.txt, type: keyword }
+  - { query: 差旅报销的截止时间和住宿标准, expected: expense.txt, type: keyword }
+  - { query: VPN 权限怎么开通, expected: vpn.txt, type: keyword }
+  - { query: 新员工入职第一天的流程, expected: onboarding.txt, type: keyword }
+  - { query: 忘记密码怎么重置, expected: password.txt, type: keyword }
+  - { query: 分支命名规范，能不能直接推 main, expected: git_branch.txt, type: keyword }
+  - { query: 单元测试覆盖率要求是多少, expected: test_coverage.txt, type: keyword }
+  - { query: 会议议程要提前多久发, expected: meeting.txt, type: keyword }
+  - { query: 食堂午餐几点开始, expected: cafeteria.txt, type: keyword }
+  - { query: 停车场月卡一个月多少钱, expected: parking.txt, type: keyword }
+  - { query: 出差餐补每天多少, expected: business_trip.txt, type: keyword }
+  - { query: 绩效考核多久做一次, expected: performance_review.txt, type: keyword }
+  - { query: 怎么申请人体工学椅, expected: equipment.txt, type: keyword }
+
+  # ---------------- 中文 · 换种说法 ----------------
+  - { query: 东西买了不想要了，钱怎么退回来, expected: refund_policy.txt, type: paraphrase }
+  - { query: 收到货以后后悔了还能不能退, expected: refund_policy.txt, type: paraphrase }
+  - { query: 工作满三年一共能休多少天假, expected: annual_leave.txt, type: paraphrase }
+  - { query: 出差住酒店一晚上最多能报多少, expected: expense.txt, type: paraphrase }
+  - { query: 想在家办公，怎么连到公司内网, expected: vpn.txt, type: paraphrase }
+  - { query: 刚来公司，电脑和账号找谁领, expected: onboarding.txt, type: paraphrase }
+  - { query: 多久要换一次登录口令, expected: password.txt, type: paraphrase }
+  - { query: 合并代码之前需要几个人同意, expected: git_branch.txt, type: paraphrase }
+  - { query: 新增接口没有写测试能不能上线, expected: test_coverage.txt, type: paraphrase }
+  - { query: 开完会要写哪些东西发给参会的人, expected: meeting.txt, type: paraphrase }
+  - { query: 晚上加餐要什么时候报名, expected: cafeteria.txt, type: paraphrase }
+  - { query: 开车上班停在哪里，怎么交费, expected: parking.txt, type: paraphrase }
+  - { query: 去外地见客户坐什么车能报, expected: business_trip.txt, type: paraphrase }
+  - { query: 觉得评分不公正可以找谁, expected: performance_review.txt, type: paraphrase }
+  - { query: 想多要一块屏幕到哪里提, expected: equipment.txt, type: paraphrase }
+
+  # ---------------- 英文 · keyword ----------------
+  - { query: docker build cache invalidation, expected: docker_cache.txt, type: keyword }
+  - { query: CI pipeline integration tests, expected: ci_pipeline.txt, type: keyword }
+  - { query: sliding window rate limit 429, expected: rate_limit.txt, type: keyword }
+  - { query: partial index in PostgreSQL, expected: pg_index.txt, type: keyword }
+  - { query: Redis cache TTL, expected: redis_cache.txt, type: keyword }
+  - { query: code review response time, expected: code_review.txt, type: keyword }
+  - { query: semantic versioning major minor patch, expected: release_process.txt, type: keyword }
+  - { query: structured logging severity levels, expected: logging_levels.txt, type: keyword }
+  - { query: expand and contract migration, expected: schema_migration.txt, type: keyword }
+  - { query: security incident hotline, expected: security_incident.txt, type: keyword }
+
+  # ---------------- 英文 · paraphrase ----------------
+  - { query: why does my image rebuild everything after I edit one line, expected: docker_cache.txt, type: paraphrase }
+  - { query: how are database changes verified before merging, expected: ci_pipeline.txt, type: paraphrase }
+  - { query: what happens when a client sends too many requests, expected: rate_limit.txt, type: paraphrase }
+  - { query: how to speed up queries that always filter on one column value, expected: pg_index.txt, type: paraphrase }
+  - { query: what does the service do when the cache goes down, expected: redis_cache.txt, type: paraphrase }
+  - { query: do formatting remarks stop a pull request from being approved, expected: code_review.txt, type: paraphrase }
+  - { query: what version number should a backwards incompatible change get, expected: release_process.txt, type: paraphrase }
+  - { query: which log level for something that will be retried automatically, expected: logging_levels.txt, type: paraphrase }
+  - { query: how to rename a column without taking the database down, expected: schema_migration.txt, type: paraphrase }
+  - { query: I clicked a suspicious link in an email, what should I do right now, expected: security_incident.txt, type: paraphrase }
+
+  # ---------------- 没有答案 (应该拒答) ----------------
+  - { query: 公司股票今天的股价是多少, expected: null, type: none }
+  - { query: 谁赢了昨晚的足球比赛, expected: null, type: none }
+  - { query: 附近哪家火锅店最好吃, expected: null, type: none }
+  - { query: 怎么做红烧肉, expected: null, type: none }
+  - { query: how to bake a chocolate cake, expected: null, type: none }
+  - { query: who won the world cup, expected: null, type: none }
+  - { query: what is the best programming language, expected: null, type: none }
+  - { query: what's the weather tomorrow, expected: null, type: none }
+
+# 回归门禁 (2026-12-28 实测, 下限比实测值留 3~8 个百分点作为余量; 见 docs/ROADMAP.md 的 M7 进展记录)。
+# hash       : 字面哈希 embedding, 没有语义 —— 换种说法的查询命中不了是正常的, 门禁只守住它擅长的部分
+#              (实测: recall@1 0.469, 关键词 recall@3 0.917, 拒答率 100%, 下限 0.35)
+# local_model: bge-small-zh-v1.5 (带检索指令, 下限 0.45)
+#              (实测: recall@1 0.878, recall@3 0.959, recall@5 0.959, MRR 0.908, nDCG@5 0.921, 拒答率 87.5%)
+thresholds:
+  hash:
+    recall_at_1: 0.40
+    keyword_recall_at_3: 0.85
+    refusal_rate: 0.90
+  local_model:
+    recall_at_1: 0.80
+    recall_at_3: 0.90
+    recall_at_5: 0.92
+    mrr: 0.85
+    ndcg_at_5: 0.88
+    zh_recall_at_5: 0.90
+    en_recall_at_5: 0.90
+    keyword_recall_at_3: 0.95
+    paraphrase_recall_at_5: 0.88
+    refusal_rate: 0.75

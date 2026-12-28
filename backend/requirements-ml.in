@@ -1,0 +1,22 @@
+# ======================================================================
+#  本地模型依赖 — 重排器 / 本地 embedding（sentence-transformers + torch）
+# ======================================================================
+# 体积大。默认部署用不到 (embedding 默认走本地哈希或远程 API), 只有确实要在本进程里
+# 加载模型时才装; 代码里对这一组依赖全部做了「没装也能跑」的降级。
+#
+# 注意: Linux 上 PyPI 的 torch 是带 CUDA 的版本 (含 nvidia-* 依赖, 好几个 GB)。
+# 只要 CPU 版时指定 PyTorch 的 CPU 索引 (能访问 download.pytorch.org 的网络下):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements-ml.txt
+#
+# 两行引用的分工:
+#   -c requirements.txt   运行时的版本以锁定文件为准, 保证三组依赖版本一致
+#   -r requirements.in    把运行时依赖包含进本文件, 使生成的 requirements-ml.txt 自包含
+#                         (用源清单而不是 Windows 锁定文件, 这样为 Linux 编译时
+#                          才带得上 uvloop 这类只在 Linux 安装的包)
+# 重新生成见 requirements.in 文件头的说明。
+# ======================================================================
+
+-c requirements.txt
+-r requirements.in
+sentence-transformers>=2.7

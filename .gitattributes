@@ -1,0 +1,22 @@
+# ============================================================
+#  行尾: 仓库里统一存 LF; 由 Git 按平台决定检出时的行尾。
+#  例外必须写死 —— bash 脚本和 git 钩子在 Windows 上如果是 CRLF 会直接跑不起来
+#  (bad interpreter), .bat 则必须是 CRLF。
+# ============================================================
+* text=auto
+
+*.sh          text eol=lf
+.githooks/*   text eol=lf
+*.bat         text eol=crlf
+*.ps1         text eol=crlf
+
+# 二进制
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.db    binary
+*.faiss binary
+*.vecstore binary

@@ -24,14 +24,16 @@ from __future__ import annotations
 import logging
 import sys
 import uuid
-from typing import Optional, Any
 
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Optional
+
 
 # 尝试导入 structlog
 try:
     import structlog
+
     _HAS_STRUCTLOG = True
 except ImportError:
     _HAS_STRUCTLOG = False
@@ -40,6 +42,7 @@ except ImportError:
 # ============================================================
 #  structlog 配置
 # ============================================================
+
 
 def setup_logging(
     name: str = "rag_system",
@@ -60,8 +63,7 @@ def setup_logging(
     """
     if _HAS_STRUCTLOG and json_output:
         return _setup_structlog(name, log_file, level)
-    else:
-        return _setup_stdlib_logging(name, log_file, level)
+    return _setup_stdlib_logging(name, log_file, level)
 
 
 def _setup_structlog(
@@ -85,9 +87,7 @@ def _setup_structlog(
     # 文件 handler
     if log_file:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
-        )
+        file_handler = RotatingFileHandler(log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
         file_handler.setLevel(level)
         std_logger.addHandler(file_handler)
 
@@ -95,11 +95,11 @@ def _setup_structlog(
 
     # 配置 structlog
     processors = [
-        structlog.contextvars.merge_contextvars,       # 合并 trace_id 等上下文
-        structlog.stdlib.add_log_level,               # 添加 level 字段
-        structlog.processors.TimeStamper(fmt="iso"),   # ISO 时间戳
+        structlog.contextvars.merge_contextvars,  # 合并 trace_id 等上下文
+        structlog.stdlib.add_log_level,  # 添加 level 字段
+        structlog.processors.TimeStamper(fmt="iso"),  # ISO 时间戳
         structlog.processors.StackInfoRenderer(),
-        structlog.processors.format_exc_info,          # 异常信息格式化
+        structlog.processors.format_exc_info,  # 异常信息格式化
     ]
 
     if level <= logging.DEBUG:
@@ -132,8 +132,7 @@ def _setup_stdlib_logging(
         return logger
 
     formatter = logging.Formatter(
-        "%(asctime)s - %(name)s - %(levelname)s - %(module)s:%(lineno)d - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
+        "%(asctime)s - %(name)s - %(levelname)s - %(module)s:%(lineno)d - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
     )
 
     console_handler = logging.StreamHandler(sys.stdout)
@@ -142,9 +141,7 @@ def _setup_stdlib_logging(
 
     if log_file:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
-        )
+        file_handler = RotatingFileHandler(log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
 
@@ -159,15 +156,13 @@ def _setup_stdlib_logging(
 logger = setup_logging()
 
 # 如果有 structlog, 获取 structlog logger (支持 .info("event", key=value) 语法)
-if _HAS_STRUCTLOG:
-    struct_logger = structlog.get_logger("rag_system")
-else:
-    struct_logger = logger
+struct_logger = structlog.get_logger("rag_system") if _HAS_STRUCTLOG else logger
 
 
 # ============================================================
 #  trace_id 上下文管理
 # ============================================================
+
 
 def bind_request_context(
     trace_id: Optional[str] = None,
@@ -228,6 +223,7 @@ def clear_request_context():
 # ============================================================
 #  兼容接口: 供已有代码使用 logger.debug/info/warning/error
 # ============================================================
+
 
 def get_logger(name: str = "rag_system"):
     """获取 logger 实例

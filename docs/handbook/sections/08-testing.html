@@ -1,0 +1,102 @@
+<section class="chapter">
+  <h2>第 9 章 自动化测试平台: 让 900 条测试在任何机器上 3 分钟跑完</h2>
+  <p>这一章讲的是「怎么给一个后端项目搭一套测试基础设施」。它和 RAG 本身无关, 但没有它, 前面八章的每一次改动都是盲改。</p>
+
+  <h3>9.1 先问: 原来的测试为什么不可信</h3>
+  <p>接手时的测试 (D23、D7、D8、D28) 是这样的: 直接连开发库, 跑一次脏一次; 连本机 Redis, 没起 Redis 就红; 每个测试文件自己写 engine / session / 假 Redis;
+  要下载模型才能跑, 访问不了 huggingface.co 就无限挂起; teardown 时每个用例都去探测 Celery broker, 没有 broker 时一个用例多等 8 秒;
+  用例之间有顺序依赖, 换个顺序就挂。结果: <code>pytest</code> 默认命令在<b>收集阶段</b>就中断了, 0 个用例执行。</p>
+  <p>目标因此很明确: <b>本地零依赖、离线、确定、顺序无关</b>地跑完全量; CI 再在真实的 PostgreSQL + Redis 上跑一遍。</p>
+
+  <h3>9.2 分层: 金字塔, 先问能不能下沉</h3>
+  <table>
+    <tr><th>目录</th><th>条数</th><th>放什么</th><th>依赖</th></tr>
+    <tr><td><code>tests/unit/</code></td><td>283</td><td>纯函数、可以用替身隔离的类</td><td>不碰数据库, 不联网</td></tr>
+    <tr><td><code>tests/integration/</code></td><td>375</td><td>真实的 services + 一次性数据库</td><td>临时 SQLite, fakeredis / 进程内降级</td></tr>
+    <tr><td><code>tests/api/</code></td><td>55</td><td>HTTP 契约: 状态码、响应形状、越权、SSE</td><td><code>api_client</code> (真中间件、假 TCP)</td></tr>
+    <tr><td><code>tests/phases/</code></td><td>218</td><td>按开发阶段的回归集合</td><td>同上</td></tr>
+    <tr><td><code>tests/evaluation/</code></td><td>9</td><td>检索质量: 指标 + 门禁</td><td>哈希向量; 真实模型按需</td></tr>
+    <tr><td><code>tests/golden/</code></td><td>22</td><td>RAG 链路快照</td><td>哈希 + mock LLM</td></tr>
+    <tr><td><code>tests/load/</code></td><td>3</td><td>并发 / 压测, 默认不跑</td><td>真实服务</td></tr>
+  </table>
+  <p><b>先问能不能下沉到 unit 层。</b>能用替身准确断言「什么时候不调用 LLM」「给 LLM 的到底是什么」的, 就不要起 HTTP 客户端;
+  只有路由、鉴权、中间件的行为才值得走 <code>api_client</code>。下面这条集成测试就是「注入替身」的典型:</p>
+  {{code:backend/tests/integration/test_hybrid_retrieval.py|start=    async def test_chunk_found_by_both_lists_outranks_vector_only_chunk|end=        assert {hit.search_type for hit in hits} == {"hybrid"}|title=一条集成测试: Given-When-Then, 断言具体}}
+
+  <h3>9.3 公共 fixture: 插件化, 按项目配置注册</h3>
+  <p>所有公共 fixture 在 <code>test-platform/conftest_plugins/</code>, <code>backend/tests/conftest.py</code> 读根目录的 <code>project_config.yaml</code>
+  把它们注册进来 —— 换一个项目只改 yaml。注册之前先做一件最重要的事: <b>把被测项目的外部依赖指向一次性的测试资源</b>, 而且必须早于任何 <code>import app.*</code>
+  (配置模块在导入时就读环境变量)。</p>
+  {{code:backend/tests/conftest.py|start=from conftest_plugins import bootstrap_plugins|end=_CFG = bootstrap_plugins|title=conftest: 先准备环境, 再注册插件}}
+
+  <h4>数据库: 一次性, 每条用例后清空</h4>
+  {{code:test-platform/conftest_plugins/db_plugin_default.py|start=    def _truncate_business_tables()|end=                conn.execute(table.delete())|title=清表: 先子表后父表 (外键顺序)}}
+  {{code:test-platform/conftest_plugins/db_plugin_default.py|start=    def _isolate_rows():|end=    registry.register("_test_database"|before=1|title=用例级隔离: 进来重置状态, 出去清表再重置}}
+  <p>为什么不每条用例建一个新库? 慢。清表足够, 前提是用例不依赖自增 id 的具体值。<code>DATABASE_URL</code> 已经设了就尊重它 (CI = PostgreSQL), 不设就指向临时目录里的 SQLite。</p>
+
+  <h4>HTTP 客户端: 真中间件, 假 TCP</h4>
+  {{code:test-platform/conftest_plugins/api_client_plugin_default.py|start=    async def api_client(|end=        app.dependency_overrides.pop(get_db_dep, None)|title=api_client: ASGI transport + 依赖覆盖}}
+  <p>它走完整的中间件链 (限流、审计、trace 都是真的), 只是不开端口。默认关限流和登录锁定 (要连续发几十个请求的用例会被打成 429), 要测限流的用例同时申请
+  <code>rate_limit_enabled</code>。<code>mock_celery_module</code> 把 Celery 钉成不可用: 不探测 broker、文档当场处理、审计直接写库。</p>
+
+  <h4>Redis: 默认降级, 按需走真实路径</h4>
+  {{code:test-platform/conftest_plugins/redis_plugin_default.py|start=    def mock_redis_module(|end=        return redis_module|title=默认: Redis 不可用, 应用走进程内降级}}
+  <p>要测 Redis <em>真实</em>路径 (限流的 Lua 脚本、<code>SET NX</code>) 的用例申请 <code>redis_backend</code>: 默认连 fakeredis, 设了 <code>TEST_REDIS_URL</code> (CI) 就连真 Redis。
+  注意注释里说的: 应用里是 <code>from app.core.redis import get_redis_client</code> 按名字导入的, 事后替换模块属性对它们不起作用, 起作用的是这两个函数运行时读的模块级变量 ——
+  这是 monkeypatch 一个常见的坑。</p>
+
+  <h3>9.4 替身: 什么可以用假的, 什么不行</h3>
+  <table>
+    <tr><th>部件</th><th>测试里用什么</th><th>为什么可以 / 不可以</th></tr>
+    <tr><td>embedding</td><td>字面哈希 (离线、确定)</td><td>检索的<em>流程</em> (融合、门槛、拒答) 和具体模型无关; 真实模型的质量由评估门禁单独覆盖</td></tr>
+    <tr><td>LLM</td><td><code>MockLLMProvider</code></td><td>它从上下文里按关键词摘片段, 回答格式和真模型一样; 提示词、引用核对、拒答都能测</td></tr>
+    <tr><td>Redis</td><td>进程内降级 / fakeredis</td><td>Lua 脚本要真 Redis (CI)</td></tr>
+    <tr><td>Celery</td><td>不可用 / <code>memory://</code></td><td>测试不往真实队列里投任务</td></tr>
+    <tr><td>时间 / 随机</td><td><code>monkeypatch</code> 固定值</td><td>过期、锁定、令牌的测试要可控</td></tr>
+  </table>
+
+  <div class="pit"><b>测试环境的 embedding 被开发机的 <code>.env</code> 改过。</b>比如阈值、分块策略在 .env 里不是默认值, 用例的结果就取决于机器。修法: 影响结果的配置在 fixture 里
+  用 <code>monkeypatch.setattr(settings, …)</code> 钉成代码默认值 (<code>retrieval_settings</code> 这类 fixture), 换过 embedding provider 之后调 <code>reset_embedding_service()</code>。</div>
+
+  <h3>9.5 质量门禁: 每一步都能阻断</h3>
+  <p>CI 原则: <b>任何一步失败, CI 就是红的</b>, 没有 <code>continue-on-error</code>。以前 lint 的三步都带 <code>continue-on-error</code>, 结果 <code>pyproject.toml</code>
+  里有非法配置项、ruff 根本加载不了, CI 却一直是绿的 (D21)。</p>
+  <table>
+    <tr><th>门禁</th><th>做什么</th><th>失败意味着</th></tr>
+    <tr><td>ruff</td><td><code>check</code> + <code>format --check</code></td><td>有 lint 错误或没格式化</td></tr>
+    <tr><td>mypy 基线</td><td>报错和 <code>mypy-baseline.txt</code> 逐条比对, 只减不增</td><td>新增类型错误, 或基线里有已修掉的条目 (该更新基线)</td></tr>
+    <tr><td>pytest</td><td>PostgreSQL + Redis, 3.11 / 3.12 矩阵; 先 <code>alembic upgrade head</code> 和 <code>alembic check</code></td><td>迁移问题、任何用例失败、覆盖率低于 65%</td></tr>
+    <tr><td>docker</td><td>构建 api / worker 镜像</td><td>构建失败, 或 api 镜像 ≥ 500 MB</td></tr>
+    <tr><td>提交钩子</td><td>暂存的 .py 过 ruff; 暂存内容做密钥扫描</td><td>lint 错误, 或提交里有 <code>.env</code> / 私钥 / API key</td></tr>
+  </table>
+  {{code:.github/workflows/ci.yml|start=      APP_ENV: test|end=TRANSFORMERS_OFFLINE: "1"|title=CI 的 test job: 环境变量名必须和 Settings 一致}}
+  {{code:backend/scripts/typecheck.py|start=def main(|end=    return 1 if failed else 0|title=mypy 基线: 用「错误内容」而不是行号比对}}
+  {{code:backend/scripts/git_hooks/pre_commit.py|start=_SECRET_PATTERNS = [|end_re=^\]$|title=密钥扫描的模式 (节选)}}
+  <p>基线按「文件 + 错误码 + 错误信息」比对, 不记行号 —— 代码挪动了行数不会被当成新错误; 同一条错误出现次数变多也算新增。基线从 175 条降到 169 条, 目标是 0。</p>
+
+  <h3>9.6 真实环境里的坑 (测试平台)</h3>
+  <table>
+    <tr><th>现象</th><th>根因</th><th>修法</th></tr>
+    <tr><td>每个 API 用例多等 8 秒</td><td>teardown 时探测一个不存在的 broker (本机连关闭的端口要 2 秒才失败)</td><td><code>mock_celery_module</code>: 根本不探测</td></tr>
+    <tr><td>reranker 测试无限挂起</td><td>访问不了 huggingface.co, 还去下载模型 (D28)</td><td>默认 <code>HF_HUB_OFFLINE=1</code>; 单用例超时 300 秒</td></tr>
+    <tr><td>换顺序就挂</td><td>用例之间留了数据 / 依赖收集顺序</td><td>清表 + 重置状态; 20 个随机种子全绿 (<code>pytest-randomly</code>)</td></tr>
+    <tr><td>4 个 pytest 并行时 argon2 报 «Memory allocation error»</td><td>15 GB 内存被吃光 (每个进程加载 torch), 是资源饥饿不是顺序问题</td><td>最多 2 个并行; 单进程 3 分钟</td></tr>
+    <tr><td>单独跑一个文件失败</td><td>覆盖率不及格 (<code>fail_under = 65</code>)</td><td>加 <code>--no-cov</code></td></tr>
+    <tr><td><code>--ff --nf</code> 报 «unrecognized arguments»</td><td>加了 <code>-p no:cacheprovider</code>, 这两个选项靠它</td><td>不要禁用 cacheprovider</td></tr>
+    <tr><td>PostgreSQL 上并发用例报 <code>IllegalStateChangeError</code></td><td>共享会话 + 过期的知识库对象 → 每次检索都去写指纹 (2.6 节)</td><td><code>populate_existing=True</code></td></tr>
+    <tr><td>lint 从未执行</td><td>配置项非法 + <code>continue-on-error</code></td><td>修配置; 去掉 continue-on-error</td></tr>
+    <tr><td>CI 的环境变量等于没设</td><td>变量名和 <code>Settings</code> 不一致 (D22)</td><td>以 <code>config.py</code> 为准逐一核对</td></tr>
+  </table>
+
+  <h3>9.7 压测与部署后验收</h3>
+  <ul>
+    <li><b>locust</b> (<code>test-platform/load/</code>): 真 RPS 控制、p50/p95/p99、HTML 报告。被测服务要关限流 (注册 / 登录是匿名限流接口)。
+    一次冒烟 (20 用户、45 秒): 456 个请求、0 失败, p50 18 ms、p95 120 ms、p99 160 ms。压测脚本自己也踩过坑: 以前从响应顶层取令牌, 而接口把令牌包在 <code>data</code> 里 (D27)。</li>
+    <li><b>verify_runtime.py</b>: 部署后走真实 HTTP 把越权隔离、令牌伪造、限流、上传校验、审计脱敏、重启后删除语义实际跑一遍, 约 3 分钟; 分 <code>before_restart</code> / <code>after_restart</code> 两段, 中间重启服务, 验证「删除的东西重启后也没回来」(D1 的回归)。</li>
+    <li><b>golden 快照</b>: 把一组固定文档和查询走完整条 RAG 链路, 结果和基线逐字比对; 改了检索 / 提示词逻辑要显式 <code>--update-golden-snapshots</code>。</li>
+  </ul>
+
+  <div class="try">写一条新的 API 测试: 用 <code>generate_case_template.py --module health --type api</code> 生成骨架, 只保留一个用例,
+  断言 <code>GET /api/v1/chat/</code> 返回的 <code>endpoints</code> 恰好是五个键。跑 <code>python -m pytest tests/api/test_health.py --no-cov</code>, 再跑两次 <code>python -m pytest tests/api -q</code>
+  看顺序是否不同 (随机种子在输出开头)。</div>
+</section>

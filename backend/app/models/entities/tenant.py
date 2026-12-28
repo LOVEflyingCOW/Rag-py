@@ -5,14 +5,14 @@
 - Tenant 有 plan 等级 (free/pro/enterprise) 用于限流和配额
 - 通过 tenant_id 在 KB/Document 层做逻辑隔离
 """
+
 from __future__ import annotations
 
-from datetime import datetime
-
-from sqlalchemy import Column, Integer, String, Boolean, DateTime
+from sqlalchemy import Boolean, Column, DateTime, Integer, String
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
+from app.core.clock import utcnow
 from app.models.database import Base
 
 
@@ -32,8 +32,8 @@ class Tenant(Base):
     max_storage_mb = Column(Integer, nullable=True, default=None)
     max_requests_per_minute = Column(Integer, nullable=True, default=None)
 
-    created_at = Column(DateTime, default=datetime.utcnow, server_default=func.now(), index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, server_default=func.now(), index=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     # 反向关系：通过 User.tenant_id 反查
     users = relationship("User", back_populates="tenant", lazy="dynamic")

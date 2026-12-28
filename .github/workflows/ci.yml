@@ -1,36 +1,28 @@
 name: CI — RAG Python Backend
 
 # ============================================================
-#  Phase 6 · GitHub Actions CI Pipeline
-#  触发: push (main/dev) + PR (所有分支)
+#  CI 流水线
+#
+#  触发: push (main / master / dev) + pull_request + 手动
+#
 #  Jobs:
-#    1) lint            — ruff check + format 静态检查
-#    2) test            — 跑 unit/integration/api/phases (83+ baseline)
-#                       — service: postgres:16-alpine + pgvector
-#                       — service: redis:7-alpine
-#                       — 上传 reports/ 产物 (coverage.xml/test-results.xml/htmlcov)
-#    3) docker-build    — 构建 docker/Dockerfile, 不 push
-#  注意:
-#    - 所有 Job 均使用 backend/ 作 working-directory
-#    - mypy 只在 lint 中 "optional continue-on-error" (历史类型欠账)
-#    - pytest 默认排除 load/slow (避免 PR 跑 30+ 并发注册超时)
+#    lint       ruff check + ruff format --check            (只装 ruff, 很快)
+#    typecheck  mypy, 报错数量不得超过基线 (backend/scripts/typecheck.py)
+#    test       pytest, Python 3.11 + 3.12 矩阵, 在真实的 PostgreSQL(pgvector) + Redis 上跑
+#    docker     构建 api / worker 两个镜像 (不推送), 并检查 api 镜像体积
+#
+#  原则: 任何一步失败, CI 就是红的。不使用 continue-on-error 和 `|| true`。
+#  (以前 lint 的三步都带 continue-on-error, 结果 pyproject.toml 里有非法配置项、
+#   ruff 根本加载不了, CI 却一直是绿的。)
+#
+#  环境变量名必须和 backend/app/core/config.py 的 Settings 一致。
 # ============================================================
 
 on:
   push:
     branches: [main, master, dev]
-    paths:
-      - 'backend/**'
-      - 'docker/**'
-      - 'pyproject.toml'
-      - '.github/workflows/**'
   pull_request:
     branches: [main, master, dev]
-    paths:
-      - 'backend/**'
-      - 'docker/**'
-      - 'pyproject.toml'
-      - '.github/workflows/**'
   workflow_dispatch:
 
 concurrency:
@@ -38,68 +30,71 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PYTHON_VERSION: '3.11'
-  WORKDIR: backend
+  PYTHON_VERSION: "3.11"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUTF8: "1"
 
-# ---------------------------------------------------------------------------
 jobs:
   # ============================================================
-  #  1) lint — ruff check + ruff format --check + (optional) mypy
+  #  1) lint
   # ============================================================
   lint:
-    name: Lint (ruff + format-check)
+    name: Lint (ruff)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ${{ env.WORKDIR }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python ${{ env.PYTHON_VERSION }}
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
-          cache-dependency-path: backend/requirements.txt
+          cache: pip
+          cache-dependency-path: backend/requirements-dev-linux.txt
 
-      - name: Install ruff / mypy
-        run: |
-          python -m pip install --upgrade pip
-          pip install ruff>=0.5 mypy>=1.10 pytest-cov
+      - name: Install ruff (same version as the lock file)
+        run: grep -E '^ruff==' backend/requirements-dev-linux.txt | xargs python -m pip install
 
-      - name: ruff check (fail on E/F)
-        run: ruff check . --config ../pyproject.toml || true
-        # ==================================================================
-        #  PHASE7-O-0.1 · Lint Strict 开关
-        #  去掉下一行 continue-on-error 前, 请先在本地跑:
-        #    test-platform/scripts/lint_fix_and_strictify.bat
-        #  直到显示 "lint strict 化完成" (ruff/mypy 退出码均 0) 再去掉
-        # ==================================================================
-        continue-on-error: true
+      - name: ruff check
+        run: ruff check backend test-platform --config pyproject.toml
 
       - name: ruff format --check
-        run: ruff format --check . --config ../pyproject.toml
-        # ↑ 同上: lint_fix_and_strictify.bat 跑通后删 continue-on-error
-        continue-on-error: true
-
-      - name: mypy (opt-in, non-blocking)
-        run: mypy app/ --ignore-missing-imports --no-error-summary || true
-        # ↑ 同上: lint_fix_and_strictify.bat 跑通后删 continue-on-error
-        continue-on-error: true
+        run: ruff format --check backend test-platform --config pyproject.toml
 
   # ============================================================
-  #  2) test — PostgreSQL+Redis 服务 + pytest 全量 (排除 load/slow)
+  #  2) typecheck
+  # ============================================================
+  typecheck:
+    name: Type check (mypy baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev-linux.txt
+
+      - name: Install dependencies (mypy needs the runtime packages for type information)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements-dev-linux.txt
+
+      - name: mypy
+        working-directory: backend
+        run: python scripts/typecheck.py
+
+  # ============================================================
+  #  3) test
   # ============================================================
   test:
-    name: Test (PostgreSQL + Redis)
+    name: Test (Python ${{ matrix.python-version }}, PostgreSQL + Redis)
     runs-on: ubuntu-latest
     needs: [lint]
-    defaults:
-      run:
-        working-directory: ${{ env.WORKDIR }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
 
-    # --- Service containers (Docker Compose 等价物) ---
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -126,168 +121,116 @@ jobs:
           --health-retries 5
 
     env:
-      # ===== 告诉 app.core.config 用 CI 配置 =====
       APP_ENV: test
       APP_DEBUG: "false"
-
-      DB_HOST: localhost
-      DB_PORT: 5432
-      DB_USER: rag_test
-      DB_PASSWORD: rag_test_pw
-      DB_NAME: rag_test
-      DB_URL: "postgresql+asyncpg://rag_test:rag_test_pw@localhost:5432/rag_test"
       DATABASE_URL: "postgresql+asyncpg://rag_test:rag_test_pw@localhost:5432/rag_test"
-
-      REDIS_URL: "redis://localhost:6379/0"
-      CELERY_BROKER_URL: "redis://localhost:6379/1"
-      CELERY_RESULT_BACKEND: "redis://localhost:6379/2"
-
-      # 用轻量 Mock LLM (不走外部 API)
+      DATABASE_SYNC_URL: "postgresql+psycopg2://rag_test:rag_test_pw@localhost:5432/rag_test"
+      # 测 Redis 真实路径 (限流的 Lua 脚本 / SET NX) 的用例连这个库; 每个用例前后都会清空它
+      TEST_REDIS_URL: redis://localhost:6379/15
+      REDIS_URL: redis://localhost:6379/0
+      # 测试不往真实的 broker 里投任务: Celery 走进程内的内存 broker
+      CELERY_BROKER_URL: memory://
+      CELERY_RESULT_BACKEND: cache+memory://
       LLM_PROVIDER: mock
-      JWT_SECRET_KEY: "ci-test-jwt-secret-change-me-please-12345"
+      # 只在 CI 里使用的密钥, 用来验证「拒绝默认密钥」的启动检查不会误伤
+      SECRET_KEY: "ci-only-secret-key-0123456789abcdef0123456789abcdef0123456789abcdef"
+      # CI 不下载模型: 走离线模式, 需要联网的测试会快速失败或跳过, 而不是挂住
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python ${{ env.PYTHON_VERSION }}
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
-          cache-dependency-path: backend/requirements.txt
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev-linux.txt
 
-      - name: Install psycopg2 build deps (Ubuntu)
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends \
-            build-essential libpq-dev gcc python3-dev
-        working-directory: ${{ github.workspace }}
-
-      - name: Install Python dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          # ============================================================
-          #  PHASE7-P0 · 测试平台新增依赖
-          #  factory_boy + Faker: 测试数据工厂 (P0-1.1)
-          #  schemathesis + hypothesis: API 契约 Fuzz 测试 (P0-1.2)
-          #  注意: schemathesis 及其依赖体积较大 (~15MB), 这里显式列出来
-          #        方便以后独立成 test-requirements.txt
-          # ============================================================
-          pip install pytest-cov pytest-asyncio httpx anyio psycopg2-binary \
-                      factory_boy Faker \
-                      schemathesis hypothesis pytest-subtests \
-                      allure-pytest
+          pip install -r backend/requirements-dev-linux.txt
 
       - name: Wait for PostgreSQL
         run: |
-          for i in {1..15}; do
+          for i in {1..30}; do
             if pg_isready -h localhost -p 5432 -U rag_test >/dev/null 2>&1; then
-              echo "PostgreSQL ready"
-              exit 0
+              echo "PostgreSQL ready"; exit 0
             fi
-            echo "waiting postgres $i..."
-            sleep 2
+            echo "waiting postgres $i..."; sleep 2
           done
-          echo "PostgreSQL not ready"
-          exit 1
+          echo "PostgreSQL not ready"; exit 1
 
-      - name: Create pgvector extension
-        run: |
-          PGPASSWORD=rag_test_pw psql -h localhost -U rag_test -d rag_test \
-            -c "CREATE EXTENSION IF NOT EXISTS vector;"
+      - name: Migrate database (alembic upgrade head)
+        working-directory: backend
+        run: alembic upgrade head
 
-      - name: Alembic upgrade head (初始化 schema)
-        run: |
-          python -c "import alembic" || pip install alembic
-          alembic -c alembic.ini upgrade head || true
-          # 不阻塞: SQLite fallback tests 里也能跑
+      - name: Detect model / migration drift (alembic check)
+        working-directory: backend
+        run: alembic check
 
-      - name: Run pytest (unit + integration + api + phases, 排除 load/slow/fuzz/demo)
-        id: pytest
-        run: |
-          pytest \
-            tests/unit tests/integration tests/api tests/phases \
-            -m "not slow and not load and not fuzz and not demo" \
-            --ignore=tests/load \
-            -v --tb=short \
-            --maxfail=5
+      - name: Run tests
+        working-directory: backend
+        run: python -m pytest
 
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-reports
+          name: pytest-reports-py${{ matrix.python-version }}
           path: |
             backend/reports/test-results.xml
             backend/reports/coverage.xml
             backend/htmlcov/
-            backend/reports/allure-results/
           retention-days: 14
 
-      # ============================================================
-      #  PHASE7-P1 · Allure Report 生成（可选）
-      #  如果想 CI 跑完直接出 HTML 报告，安装 Java + allure-cli：
-      #    sudo apt-get install -y default-jre
-      #    npm install -g allure-commandline
-      #    allure generate backend/reports/allure-results -o backend/reports/allure-report --clean
-      #  本项目默认只上传 allure-results/ 原始 JSON，让用户本地用
-      #  allure open reports/allure-results 自己生成（避免 CI 装 Java 慢）
-      # ============================================================
-      - name: Upload allure raw results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: allure-results
-          path: backend/reports/allure-results/
-          retention-days: 14
-
-      # ============================================================
-      #  PHASE7-O-0.2 · Codecov Bot 覆盖率增量提醒
-      #  使用方式:
-      #    1) 去 https://codecov.io/ 申请本仓库的 Token
-      #    2) 在 GitHub 仓库 Settings → Secrets and variables → Actions
-      #       新增 Repository Secret, 名字 CODECOV_TOKEN
-      #    3) 下次 CI 跑 test Job, Codecov Bot 就会在 PR 评论
-      #       "Coverage +1.2% / -0.3%"
-      #  注意:
-      #    - fail_ci_if_error=false → 没填 Token 时也静默, 不会挂 CI
-      #    - if: always() → 哪怕 pytest 挂了也尝试上传 (部分覆盖也有参考)
-      # ============================================================
-      - name: Upload coverage to Codecov
-        if: always()
-        uses: codecov/codecov-action@v4
-        with:
-          files: backend/reports/coverage.xml
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
-          verbose: true
-
   # ============================================================
-  #  3) docker-build — 只验证镜像能构建, 不推送镜像仓库
+  #  4) docker — 构建镜像, 不推送
   # ============================================================
-  docker-build:
-    name: Docker Image Build
+  docker:
+    name: Docker build (api + worker)
     runs-on: ubuntu-latest
     needs: [test]
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    # fork 的 PR 不构建 (不消耗对方额度, 也不暴露任何 secret)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Build (no push)
+      - name: Build api image
         uses: docker/build-push-action@v5
         with:
           context: backend
           file: docker/Dockerfile
+          target: api
           push: false
-          tags: rag-py-backend:ci-${{ github.sha }}
+          load: true
+          tags: rag-py-backend:api-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          build-args: |
-            BUILDKIT_INLINE_CACHE=1
+
+      - name: Build worker image
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          file: docker/Dockerfile
+          target: worker
+          push: false
+          load: true
+          tags: rag-py-backend:worker-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: api image must stay under 500 MB
+        run: |
+          BYTES=$(docker image inspect rag-py-backend:api-${{ github.sha }} --format '{{.Size}}')
+          MB=$((BYTES / 1024 / 1024))
+          echo "api image size: ${MB} MB"
+          if [ "$MB" -ge 500 ]; then
+            echo "::error::api 镜像 ${MB} MB, 超过 500 MB 上限 (torch 等模型依赖只能进 --build-arg INSTALL_ML=1 的镜像)"
+            exit 1
+          fi

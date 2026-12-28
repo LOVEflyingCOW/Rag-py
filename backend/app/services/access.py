@@ -3,6 +3,7 @@
 集中放置 H7 多租户隔离逻辑，供 KB / Document / Retrieval / Chat / Agent 各层复用，
 避免每处各自实现一套权限判断导致漏校验。
 """
+
 from __future__ import annotations
 
 from typing import Optional
@@ -10,8 +11,8 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.entities.user import User
 from app.models.entities.knowledge_base import KnowledgeBase
+from app.models.entities.user import User
 
 
 async def get_user_tenant_id(db: AsyncSession, user_id: Optional[int]) -> Optional[int]:
@@ -51,9 +52,7 @@ def user_can_read_kb(
         return False
     if kb.is_public:
         return True
-    if user_id is not None and kb.user_id == user_id:
-        return True
-    return False
+    return user_id is not None and kb.user_id == user_id
 
 
 async def kb_readable(

@@ -1,0 +1,136 @@
+# ============================================================
+#  RAG-PY 告警规则 (Prometheus)
+#
+#  接入:
+#    1) Prometheus 抓取指标 (指标端点是 /health/metrics, 不需要登录):
+#         scrape_configs:
+#           - job_name: rag-py
+#             metrics_path: /health/metrics
+#             static_configs:
+#               - targets: ["rag-py-host:8000"]
+#    2) 加载本文件:
+#         rule_files:
+#           - /etc/prometheus/ragpy-alerts.yml
+#    3) promtool check rules /etc/prometheus/ragpy-alerts.yml   # 改完先校验
+#
+#  指标名与标签和 backend/app/core/metrics.py 一致; 告警名统一以 RAGPY_ 开头,
+#  便于在 Alertmanager 里按前缀路由。阈值是起点, 按实际流量调。
+# ============================================================
+
+groups:
+  - name: rag-py.availability
+    rules:
+      - alert: RAGPY_TargetDown
+        expr: up{job="rag-py"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RAG-PY 指标抓取失败 ({{ $labels.instance }})"
+          description: "2 分钟抓不到 /health/metrics。先 GET /health/liveness 区分: 进程挂了 (连接被拒) 还是只是抓取网络不通。"
+
+      - alert: RAGPY_CeleryBrokerDown
+        expr: rag_celery_broker_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Celery broker (Redis) 不可达"
+          description: "后台任务投递不出去, 审计日志自动改为直接写库 (rag_audit_writes_total{mode=\"db\"})。看 /health/readiness 里 redis 检查项的结果, 检查 Redis。"
+
+      - alert: RAGPY_NoCeleryWorkers
+        expr: rag_celery_workers == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "10 分钟内没有 Celery worker 响应"
+          description: "大文档 (超过 UPLOAD_INLINE_MAX_BYTES) 会一直停在 processing。检查 worker 容器 / 进程; 恢复后执行 python -m app.cli requeue-stuck 重排卡住的文档。"
+
+      - alert: RAGPY_QueueBacklog
+        expr: max by (queue) (rag_celery_queue_backlog) > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "队列 {{ $labels.queue }} 积压超过 100 个任务"
+          description: "10 分钟以上持续积压: worker 处理不过来, 或者没有 worker 在消费这个队列 (就绪检查里会显示 queues_uncovered)。审计走的是 audit 队列, 积压期间审计记录是延迟落库的。"
+
+  - name: rag-py.requests
+    rules:
+      - alert: RAGPY_HighErrorRate
+        expr: |
+          sum(rate(rag_http_requests_total{status=~"5..", path!="/health"}[5m]))
+            / sum(rate(rag_http_requests_total{path!="/health"}[5m])) > 0.05
+          and
+          sum(rate(rag_http_requests_total{path!="/health"}[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "5xx 比例超过 5%"
+          description: "最近 5 分钟 5xx 占比 {{ $value | humanizePercentage }} (QPS 超过 0.2 才触发, 避免低流量误报)。看应用日志里的 Traceback 和 /health/readiness。"
+
+      - alert: RAGPY_HighLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(rag_http_request_duration_seconds_bucket{path!="/health"}[5m]))) > 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 p95 延迟超过 5 秒"
+          description: "p95 = {{ $value | humanizeDuration }}。对比 rag_retrieval_duration_seconds (检索) 和 rag_llm_duration_seconds (生成) 看慢在哪一段。"
+
+      - alert: RAGPY_SlowLLM
+        expr: histogram_quantile(0.95, sum by (le) (rate(rag_llm_duration_seconds_bucket[10m]))) > 30
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM 生成 p95 超过 30 秒"
+          description: "p95 = {{ $value | humanizeDuration }} (provider: {{ $labels.provider }})。检查模型供应商状态和出网链路; 长时间如此就考虑换 provider 或加超时降级。"
+
+  - name: rag-py.documents
+    rules:
+      - alert: RAGPY_StuckDocuments
+        expr: rag_documents_stuck > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} 个文档卡在 processing"
+          description: "超过 DOCUMENT_STUCK_SECONDS 没处理完。beat 会定时重排; 持续出现通常说明 worker 没在消费 (和 RAGPY_NoCeleryWorkers 一起看)。"
+
+      - alert: RAGPY_DocumentFailures
+        expr: |
+          sum(rate(rag_documents_processed_total{status="failed"}[15m]))
+            / sum(rate(rag_documents_processed_total[15m])) > 0.2
+          and
+          sum(rate(rag_documents_processed_total[15m])) > 0.01
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "文档处理失败率超过 20%"
+          description: "失败原因写在 documents.error_message (文件损坏 / 不支持的编码 / embedding 服务不可用)。先看是不是 embedding API 挂了。"
+
+  - name: rag-py.integrity
+    rules:
+      - alert: RAGPY_AuditEntriesDropped
+        expr: increase(rag_audit_writes_total{mode="dropped"}[10m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "有审计日志被丢弃"
+          description: "最近 10 分钟丢弃 {{ $value | printf \"%.0f\" }} 条 (待写入数超过了上限)。审计是合规要求: 检查数据库写入延迟, 确认 rag_audit_writes_total{mode=\"db\"} / {mode=\"celery\"} 在正常增长。"
+
+      - alert: RAGPY_DbPoolNearlyExhausted
+        expr: |
+          rag_db_pool_in_use / rag_db_pool_size > 0.9
+          and
+          rag_db_pool_size > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "数据库连接池使用率超过 90%"
+          description: "持续 10 分钟接近用满, 新请求要排队等连接 (超过 DB_POOL_TIMEOUT 秒就报错)。调大 DB_POOL_SIZE / DB_MAX_OVERFLOW, 或者排查慢查询。"

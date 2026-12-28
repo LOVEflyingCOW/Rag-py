@@ -1,0 +1,50 @@
+<section class="chapter">
+  <h2>第 8 章 可观测性与运维: 出问题时你能看到什么</h2>
+
+  <h3>8.1 三个探针, 各司其职</h3>
+  <table>
+    <tr><th>端点</th><th>看什么</th><th>配置建议</th></tr>
+    <tr><td><code>GET /health/liveness</code></td><td>进程活着就行, 不碰任何依赖</td><td>liveness 探针</td></tr>
+    <tr><td><code>GET /health/readiness</code></td><td>database / schema / redis / celery, 全部 ok 才 200</td><td>readiness 探针</td></tr>
+    <tr><td><code>GET /health</code></td><td>readiness 的信息 + 连接池详情</td><td>人工排查</td></tr>
+  </table>
+  {{code:backend/app/api/health.py|start=async def readiness|end=    return |title=就绪检查: 每一项都带超时}}
+  <div class="pit"><b>探针自己会被依赖拖死。</b>以前就绪检查里直接 <code>await</code> 数据库和 Redis, 依赖卡住时探针也跟着挂住, k8s 等不到响应就重启 —— 把一个慢依赖变成了一次事故。
+  修法: 每项检查包一层 <code>wait_for(…, timeout=HEALTH_CHECK_TIMEOUT_SECONDS)</code> (默认 1 秒); 实测停掉 Redis, readiness 1 秒左右返回 503, liveness 始终 200。</div>
+
+  <h3>8.2 日志: 一个 trace id 串起所有组件</h3>
+  {{code:backend/app/core/middleware/tracing.py|start=class TracingMiddleware|end=        return response|title=请求一开始就发 trace id}}
+  <p>日志是结构化 JSON, 控制台 + <code>data/rag_system.log</code> (10 MB 轮转, 保留 5 份)。排一个问题的套路: 拿响应头里的 <code>X-Trace-ID</code>, 在日志里 grep 它,
+  这次请求的检索 (候选数、命中数、耗时)、大模型调用、审计写入就都出来了。</p>
+
+  <h3>8.3 指标与告警</h3>
+  <p><code>GET /health/metrics</code> 是 Prometheus 文本格式: 请求数与延迟 (path 用路由模板, 标签不会爆)、检索 / 生成分别的延迟、文档处理结果与卡死数、
+  worker 数与各队列积压、审计写入模式 (<code>celery</code> / <code>db</code> / <code>dropped</code>)、连接池使用、活跃用户、缓存命中率。
+  <code>monitoring/prometheus-alerts.yml</code> 里有对应的告警规则 (目标失联、broker 不可达、没有 worker、5xx 比例、文档卡死、审计被丢弃、连接池将满)。</p>
+
+  <h3>8.4 运维命令</h3>
+  <table>
+    <tr><th>命令</th><th>用途</th></tr>
+    <tr><td><code>python -m app.cli status</code></td><td>环境、数据库、当前 embedding、分块策略、schema 版本、卡住的文档</td></tr>
+    <tr><td><code>python -m app.cli eval</code></td><td>检索质量 (第 4 章)</td></tr>
+    <tr><td><code>python -m app.cli reindex [--kb ID] [--dim N]</code></td><td>重建向量; 换维度时先改列</td></tr>
+    <tr><td><code>python -m app.cli requeue-stuck</code></td><td>重新处理中断的文档</td></tr>
+    <tr><td><code>python -m app.migrate [--status]</code></td><td>迁移 / 看是否最新</td></tr>
+    <tr><td><code>python scripts/typecheck.py</code></td><td>mypy 基线</td></tr>
+  </table>
+
+  <h3>8.5 镜像与编排</h3>
+  <ul>
+    <li>一个 Dockerfile, 两个 target (<code>api</code> / <code>worker</code>), 非 root (uid 10001) 运行, 只接受预编译 wheel (构建可复现)。默认镜像 &lt; 500 MB,
+  torch 这类模型依赖只能进 <code>INSTALL_ML=1</code> 的镜像 (CI 检查体积)。</li>
+    <li>compose: postgres → redis → <code>migrate</code> (跑完就退出) → api + worker + beat; 服务没有固定容器名, 换个项目名就能和别的栈并存。</li>
+    <li>优雅关闭: 停探测 → 等审计写入落盘 (最多 5 秒) → 关 Redis → 释放数据库连接。</li>
+  </ul>
+  <div class="pit"><b>D9: Dockerfile 装了 <code>libffi7</code>, 在 Debian bookworm 里已经不存在。</b>这是只读代码发现不了的 (当时也确实没有实际构建过镜像)。
+  修法: 用运行时镜像里实际有的包, 并且让 CI 每次都构建一遍两个镜像 —— 「构建能过」本身就是一个要被自动验证的事实。</div>
+  <div class="pit"><b>compose 里 SECRET_KEY 传了空串, 开发模式下进程照常启动</b>, 直到第一个登录请求才因为 «HMAC key must not be empty» 崩掉。
+  这就是启动校验里 «空密钥任何环境都拒绝» 那条规则的来历 (6.4)。</div>
+
+  <div class="try">停掉 Redis (或 docker 里的 redis 容器), 每 2 秒 <code>curl /health/readiness</code> 一次: 503 来得多快? 再 <code>curl /health/metrics | grep rag_celery</code>,
+  看 worker 和队列的状态 —— 这两个命令是线上排查的第一反应。</div>
+</section>

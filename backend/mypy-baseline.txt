@@ -1,0 +1,170 @@
+# mypy 基线, 由 backend/scripts/typecheck.py --update 生成。只删不增, 不要手工添加条目。
+backend/app/api/health.py: [no-any-return] Returning Any from function declared to return "dict[Any, Any]"
+backend/app/api/v1/auth.py: [arg-type] Argument 1 to "create_access_token" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/auth.py: [arg-type] Argument 1 to "create_refresh_token" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/auth.py: [arg-type] Argument 1 to "needs_rehash" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/auth.py: [arg-type] Argument 2 to "_save_refresh_token" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/auth.py: [arg-type] Argument 2 to "_save_refresh_token" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/auth.py: [arg-type] Argument 2 to "_save_refresh_token" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/auth.py: [arg-type] Argument 2 to "create_access_token" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/auth.py: [arg-type] Argument 2 to "verify_password" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/auth.py: [arg-type] Argument 3 to "_save_refresh_token" has incompatible type "str | None"; expected "str"
+backend/app/api/v1/auth.py: [arg-type] Argument 3 to "_save_refresh_token" has incompatible type "str | None"; expected "str"
+backend/app/api/v1/auth.py: [arg-type] Argument 3 to "_save_refresh_token" has incompatible type "str | None"; expected "str"
+backend/app/api/v1/auth.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/api/v1/conversation.py: [arg-type] Argument "created_at" to "ConversationItem" has incompatible type "Column[datetime]"; expected "datetime | None"
+backend/app/api/v1/conversation.py: [arg-type] Argument "id" to "ConversationItem" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/conversation.py: [arg-type] Argument "knowledge_base_id" to "ConversationItem" has incompatible type "Column[int]"; expected "int | None"
+backend/app/api/v1/conversation.py: [arg-type] Argument "title" to "ConversationItem" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/conversation.py: [arg-type] Argument "updated_at" to "ConversationItem" has incompatible type "Column[datetime]"; expected "datetime | None"
+backend/app/api/v1/document.py: [arg-type] Argument "chunk_index" to "ChunkInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "content" to "ChunkInfo" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/document.py: [arg-type] Argument "created_at" to "DocumentInfo" has incompatible type "Column[datetime]"; expected "datetime"
+backend/app/api/v1/document.py: [arg-type] Argument "document_id" to "ChunkInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "error_message" to "DocumentInfo" has incompatible type "Column[str]"; expected "str | None"
+backend/app/api/v1/document.py: [arg-type] Argument "file_size" to "DocumentInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "file_type" to "DocumentInfo" has incompatible type "Column[str]"; expected "str | None"
+backend/app/api/v1/document.py: [arg-type] Argument "filename" to "DocumentInfo" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/document.py: [arg-type] Argument "id" to "ChunkInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "id" to "DocumentInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "knowledge_base_id" to "DocumentInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "results" to "SearchResponse" has incompatible type "list[dict[str, Any]]"; expected "list[SearchResult]"
+backend/app/api/v1/document.py: [arg-type] Argument "status" to "DocumentInfo" has incompatible type "Column[str]"; expected "str"
+backend/app/api/v1/document.py: [arg-type] Argument "total_chunks" to "DocumentInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/document.py: [arg-type] Argument "updated_at" to "DocumentInfo" has incompatible type "Column[datetime]"; expected "datetime"
+backend/app/api/v1/document.py: [arg-type] Argument "vector_index" to "ChunkInfo" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/integration.py: [arg-type] Argument 1 to "ingest_text" of "DocumentService" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/integration.py: [arg-type] Argument 2 to "_answer_with_rag" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/integration.py: [arg-type] Argument 2 to "parse_generic_http" of "IntegrationService" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/integration.py: [arg-type] Argument 3 to "parse_shopify_webhook" of "IntegrationService" has incompatible type "Column[int]"; expected "int"
+backend/app/api/v1/integration.py: [var-annotated] Need type annotation for "sources" (hint: "sources: list[<type>] = ...")
+backend/app/api/v1/oauth.py: [no-any-return] Returning Any from function declared to return "str | None"
+backend/app/cli.py: [arg-type] Argument 2 to "process_document" has incompatible type "Column[int]"; expected "int"
+backend/app/cli.py: [no-any-return] Returning Any from function declared to return "int"
+backend/app/core/cache.py: [misc] Incompatible types in "await" (actual type "list[Any]", expected type "Awaitable[Any]")
+backend/app/core/cache.py: [no-any-return] Returning Any from function declared to return "list[Any] | None"
+backend/app/core/cache.py: [no-any-return] Returning Any from function declared to return "list[Any] | None"
+backend/app/core/cache.py: [no-any-return] Returning Any from function declared to return "list[Any] | None"
+backend/app/core/cache.py: [no-any-return] Returning Any from function declared to return "str | None"
+backend/app/core/cache.py: [return-value] Incompatible return value type (got "bytes | str | None", expected "str | None")
+backend/app/core/client_ip.py: [no-any-return] Returning Any from function declared to return "str"
+backend/app/core/client_ip.py: [no-any-return] Returning Any from function declared to return "str"
+backend/app/core/exceptions.py: [attr-defined] "Exception" has no attribute "errors"
+backend/app/core/logging.py: [arg-type] Argument "processors" to "configure" has incompatible type "list[object]"; expected "Iterable[Callable[[Any, str, MutableMapping[str, Any]], Mapping[str, Any] | str | bytes | bytearray | tuple[Any, ...]]] | None"
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Counter")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Counter")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Counter")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Counter")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Gauge")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Histogram")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Histogram")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Histogram")
+backend/app/core/metrics.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Histogram")
+backend/app/core/middleware/metrics.py: [no-any-return] Returning Any from function declared to return "str"
+backend/app/core/security.py: [assignment] Incompatible types in assignment (expression has type "list[float]", target has type "deque[float]")
+backend/app/core/task_dispatch.py: [attr-defined] "Callable[..., Any]" has no attribute "apply_async"
+backend/app/core/task_dispatch.py: [no-any-return] Returning Any from function declared to return "bool"
+backend/app/core/task_dispatch.py: [no-any-return] Returning Any from function declared to return "bool"
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__enter__"; maybe "__aenter__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__enter__"; maybe "__aenter__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__enter__"; maybe "__aenter__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__enter__"; maybe "__aenter__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__exit__"; maybe "__aexit__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__exit__"; maybe "__aexit__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__exit__"; maybe "__aexit__"?
+backend/app/main.py: [attr-defined] "_swallow" has no attribute "__exit__"; maybe "__aexit__"?
+backend/app/models/schemas/_compat.py: [attr-defined] Module "pydantic" has no attribute "field_validator"
+backend/app/models/schemas/_compat.py: [typeddict-unknown-key] Extra key "from_attributes" for TypedDict "ConfigDict"
+backend/app/processors/document/chunker_factory.py: [var-annotated] Need type annotation for "merged" (hint: "merged: list[<type>] = ...")
+backend/app/processors/document/chunker_factory.py: [var-annotated] Need type annotation for "results" (hint: "results: list[<type>] = ...")
+backend/app/processors/document/document_processor.py: [no-any-return] Returning Any from function declared to return "str"
+backend/app/processors/document/markdown_parser.py: [var-annotated] Need type annotation for "counts" (hint: "counts: dict[<type>, <type>] = ...")
+backend/app/processors/embedding/embedding_service.py: [override] Cannot override writeable attribute with read-only property
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "AsyncIterator[ChatResult]"
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "ChatResult"
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "ChatResult"
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "Iterator[ChatResult]"
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "int"
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "str"
+backend/app/processors/llm/llm_service.py: [no-any-return] Returning Any from function declared to return "str"
+backend/app/processors/retrieval/reranker.py: [union-attr] Item "None" of "CrossEncoder | None" has no attribute "predict"
+backend/app/processors/retrieval/reranker.py: [var-annotated] Need type annotation for "keywords" (hint: "keywords: list[<type>] = ...")
+backend/app/services/access.py: [return-value] Incompatible return value type (got "ColumnElement[bool]", expected "bool")
+backend/app/services/access.py: [return-value] Incompatible return value type (got "Literal[False] | ColumnElement[bool]", expected "bool")
+backend/app/services/agent_service.py: [arg-type] Argument 2 to "kb_readable" has incompatible type "Column[int]"; expected "int"
+backend/app/services/conversation_service.py: [arg-type] Argument "conv_id" to "_append_message" of "ConversationService" has incompatible type "Column[int]"; expected "int"
+backend/app/services/conversation_service.py: [arg-type] Argument "conv_id" to "_append_message" of "ConversationService" has incompatible type "Column[int]"; expected "int"
+backend/app/services/conversation_service.py: [arg-type] Argument 1 to "loads" has incompatible type "Column[str]"; expected "str | bytes | bytearray"
+backend/app/services/conversation_service.py: [assignment] Incompatible types in assignment (expression has type "datetime", variable has type "Column[datetime]")
+backend/app/services/conversation_service.py: [assignment] Incompatible types in assignment (expression has type "datetime", variable has type "Column[datetime]")
+backend/app/services/conversation_service.py: [assignment] Incompatible types in assignment (expression has type "datetime", variable has type "Column[datetime]")
+backend/app/services/conversation_service.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/conversation_service.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/conversation_service.py: [attr-defined] "int" has no attribute "id"
+backend/app/services/conversation_service.py: [attr-defined] "int" has no attribute "id"
+backend/app/services/conversation_service.py: [operator] Unsupported operand types for - ("None" and "int")
+backend/app/services/conversation_service.py: [operator] Unsupported operand types for < ("int" and "None")
+backend/app/services/conversation_service.py: [operator] Unsupported operand types for <= ("int" and "None")
+backend/app/services/conversation_service.py: [operator] Unsupported operand types for >= ("int" and "None")
+backend/app/services/document_service.py: [arg-type] Argument 1 to "_forget_cached_index" has incompatible type "Column[int]"; expected "int | None"
+backend/app/services/document_service.py: [arg-type] Argument 1 to "_refresh_kb_counters" of "DocumentService" has incompatible type "Column[int]"; expected "int | None"
+backend/app/services/document_service.py: [arg-type] Argument 1 to "_run_inline" of "DocumentService" has incompatible type "Column[int]"; expected "int"
+backend/app/services/document_service.py: [arg-type] Argument 1 to "_run_inline" of "DocumentService" has incompatible type "Column[int]"; expected "int"
+backend/app/services/document_service.py: [arg-type] Argument 1 to "remove_upload_file" has incompatible type "Column[str]"; expected "str | None"
+backend/app/services/document_service.py: [arg-type] Argument 2 to "_run_inline" of "DocumentService" has incompatible type "Column[int] | int"; expected "int | None"
+backend/app/services/document_service.py: [arg-type] Argument 2 to "_run_inline" of "DocumentService" has incompatible type "int | Column[int]"; expected "int | None"
+backend/app/services/document_service.py: [arg-type] Argument 2 to "kb_readable" has incompatible type "Column[int]"; expected "int"
+backend/app/services/document_service.py: [arg-type] Argument 2 to "requires_kb_owner_or_admin" has incompatible type "Column[int]"; expected "int"
+backend/app/services/document_service.py: [arg-type] Argument 3 to "_run_inline" of "DocumentService" has incompatible type "Column[int] | int"; expected "int | None"
+backend/app/services/document_service.py: [arg-type] Argument 3 to "_run_inline" of "DocumentService" has incompatible type "int | Column[int]"; expected "int | None"
+backend/app/services/document_service.py: [assignment] Incompatible types in assignment (expression has type "int | None", variable has type "Column[int]")
+backend/app/services/document_service.py: [assignment] Incompatible types in assignment (expression has type "int | None", variable has type "Column[int]")
+backend/app/services/ingestion.py: [arg-type] Argument "chunk_overlap" to "DocumentProcessor" has incompatible type "int | Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument "chunk_overlap" to "split_text" has incompatible type "int | Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument "chunk_size" to "DocumentProcessor" has incompatible type "int | Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument "chunk_size" to "split_text" has incompatible type "int | Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 1 to "_forget_cached_index" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 1 to "_forget_cached_index" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 1 to "extract_text" of "DocumentProcessor" has incompatible type "Column[str]"; expected "str"
+backend/app/services/ingestion.py: [arg-type] Argument 2 to "_replace_chunks" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 2 to "_replace_chunks" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 2 to "recompute_kb_counters" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 2 to "recompute_kb_counters" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 2 to "recompute_kb_counters" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 3 to "_replace_chunks" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [arg-type] Argument 3 to "_replace_chunks" has incompatible type "Column[int]"; expected "int"
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "int | None", variable has type "Column[int]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "int | None", variable has type "Column[int]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "int", variable has type "Column[int]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "int", variable has type "Column[int]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/ingestion.py: [assignment] Incompatible types in assignment (expression has type "str", variable has type "Column[str]")
+backend/app/services/ingestion.py: [return-value] Incompatible return value type (got "Column[str]", expected "str")
+backend/app/services/integration_service.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "dict[str, Any]")
+backend/app/services/integration_service.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "dict[str, Any]")
+backend/app/services/integration_service.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "list[dict[str, Any]]")
+backend/app/services/integration_service.py: [assignment] Incompatible types in assignment (expression has type "None", variable has type "list[dict[str, Any]]")
+backend/app/services/kb_service.py: [arg-type] Argument 1 to "max" has incompatible type "int"; expected "Column[int]"
+backend/app/services/kb_service.py: [arg-type] Argument 1 to "max" has incompatible type "int"; expected "Column[int]"
+backend/app/services/kb_service.py: [arg-type] Argument 2 to "max" has incompatible type "ColumnElement[int]"; expected "Column[int]"
+backend/app/services/kb_service.py: [arg-type] Argument 2 to "max" has incompatible type "ColumnElement[int]"; expected "Column[int]"
+backend/app/services/kb_service.py: [return-value] Incompatible return value type (got "tuple[Sequence[KnowledgeBase], int | None]", expected "tuple[list[KnowledgeBase], int]")
+backend/app/services/vector_index.py: [attr-defined] "Result[Any]" has no attribute "rowcount"
+backend/app/services/vector_index.py: [no-any-return] Returning Any from function declared to return "ndarray[Any, Any] | None"
+backend/app/services/vector_index.py: [no-any-return] Returning Any from function declared to return "ndarray[Any, Any]"
+backend/app/services/webhook_tokens.py: [arg-type] Argument 2 to "requires_kb_owner_or_admin" has incompatible type "Column[int]"; expected "int"
+backend/app/services/webhook_tokens.py: [assignment] Incompatible types in assignment (expression has type "bool", variable has type "Column[bool]")
+backend/app/tasks/audit_tasks.py: [attr-defined] "Result[Any]" has no attribute "rowcount"
+backend/app/tasks/document_tasks.py: [arg-type] Argument 2 to "process_document" has incompatible type "Column[int]"; expected "int"

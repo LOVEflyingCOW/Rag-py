@@ -1,0 +1,39 @@
+# ======================================================================
+#  开发与测试依赖 — pytest / 契约测试 / 压测 / lint / 锁定工具
+# ======================================================================
+# 不进生产镜像。重新生成见 requirements.in 文件头的说明。
+#
+# 这一组不含 torch / sentence-transformers (CI 和日常开发都用不到, 而且 Linux 上
+# PyPI 的 torch 是带 CUDA 的版本, 有好几个 GB)。要在本地跑「模型已安装」分支的测试,
+# 额外装 requirements-ml.txt:
+#   pip install -r requirements-dev.txt -r requirements-ml.txt
+#
+# 两行引用的分工 (同 requirements-ml.in):
+#   -c requirements.txt   运行时的版本以锁定文件为准
+#   -r requirements.in    包含运行时依赖, 使生成的 requirements-dev*.txt 自包含
+# ======================================================================
+
+-c requirements.txt
+-r requirements.in
+
+# ===== Test =====
+pytest>=7.0
+pytest-asyncio>=0.23
+pytest-cov>=4.0
+pytest-randomly>=3.15
+pytest-timeout>=2.3
+factory-boy>=3.3            # test-platform Factory Boy 数据工厂
+Faker>=19                   # test-platform 数据工厂假数据
+allure-pytest>=2.13         # test-platform Allure 报告
+schemathesis>=4.25          # API 契约 Fuzz（4.x API）
+hypothesis>=6.0
+fakeredis[lua]>=2.23        # 没有真 Redis 时测限流 / 黑名单 / 幂等 (lua: 限流脚本需要)
+PyYAML>=6.0                 # Golden Set 数据外置 YAML; project_config.yaml
+
+# ===== Load test =====
+locust>=2.20
+
+# ===== Lint / type check / 依赖锁定 =====
+ruff>=0.5
+mypy>=1.10
+uv>=0.5

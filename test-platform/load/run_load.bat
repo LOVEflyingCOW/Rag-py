@@ -7,9 +7,15 @@ REM
 REM  示例:
 REM    run_load.bat                          REM 默认: mixed, 50 users, 5/s, 30s
 REM    run_load.bat health 100 10 60s        REM health 场景, 100 用户, 10/s, 60s
-REM    run_load.bat rag 30 3 120s             REM RAG 链路, 30 用户, 3/s, 2 分钟
+REM    run_load.bat rag 30 3 120s            REM 检索链路, 30 用户, 3/s, 2 分钟
 REM
-REM  前提: app 已在 http://localhost:8000 跑起来
+REM  前提:
+REM    1) app 已在 http://localhost:8000 跑起来，并且是用 RATE_LIMIT_ENABLED=false 启动的
+REM       (注册/登录是匿名限流接口, 不关限流几十个并发用户几秒后全是 429)
+REM    2) rag / chat 场景需要知识库: 设环境变量 LOAD_KB_ID 指向一个已上传文档的知识库；
+REM       不设的话每个虚拟用户会自建一个
+REM
+REM  venv 的查找顺序: 已激活的 venv > 环境变量 RAGPY_VENV > 仓库根目录下的 venv > PATH 上的 locust
 REM ============================================================
 
 setlocal
@@ -27,23 +33,34 @@ if "%RUN_TIME%"=="" set RUN_TIME=30s
 REM ---- 路径 ----
 set LOAD_DIR=%~dp0
 set REPO_ROOT=%LOAD_DIR%..\..
-set VENV_PY=%REPO_ROOT%\venv\Scripts\python.exe
-set VENV_LOCUST=%REPO_ROOT%\venv\Scripts\locust.exe
 set REPORT_DIR=%REPO_ROOT%\backend\reports
 
-REM ---- 检查 venv ----
-if not exist "%VENV_LOCUST%" (
-    echo [ERROR] locust 未安装. 在 venv 里跑:
-    echo     %VENV_PY% -m pip install locust
+REM ---- 定位 locust ----
+set LOCUST_CMD=locust
+if defined VIRTUAL_ENV (
+    set "LOCUST_CMD=%VIRTUAL_ENV%\Scripts\locust.exe"
+    goto locust_found
+)
+set "VENV=%REPO_ROOT%\venv"
+if defined RAGPY_VENV set "VENV=%RAGPY_VENV%"
+if exist "%VENV%\Scripts\locust.exe" (
+    set "LOCUST_CMD=%VENV%\Scripts\locust.exe"
+    goto locust_found
+)
+where locust >nul 2>nul
+if errorlevel 1 (
+    echo [ERROR] 未找到 locust。在 venv 里执行:
+    echo     pip install -r backend\requirements-dev.txt
+    echo     venv 不在仓库根目录时，请设置环境变量 RAGPY_VENV 指向它，或先激活 venv
     exit /b 1
 )
 
-REM ---- 确保 reports 目录存在 ----
+:locust_found
 if not exist "%REPORT_DIR%" mkdir "%REPORT_DIR%"
 
-REM ---- 时间戳 ----
-for /f "tokens=2 delims==" %%a in ('wmic OS Get localdatetime /value 2^>nul') do set "dt=%%a"
-set TS=%dt:~0,8%_%dt:~8,6%
+REM ---- 时间戳（用 PowerShell：新版 Windows 已经没有 wmic）----
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set TS=%%i
+if "%TS%"=="" set TS=manual
 set HTML_REPORT=%REPORT_DIR%\locust_%SCENARIO%_%TS%.html
 set CSV_PREFIX=%REPORT_DIR%\locust_%SCENARIO%_%TS%
 
@@ -51,8 +68,6 @@ REM ---- 构造命令 ----
 set HOST=http://localhost:8000
 set COMMON_ARGS=-f "%LOAD_DIR%locustfile.py" --host %HOST% --headless
 set LOAD_ARGS=--users %USERS% --spawn-rate %SPAWN_RATE% --run-time %RUN_TIME%
-
-REM --tags 处理（mixed 不传 --tags）
 set TAG_ARGS=
 if /I not "%SCENARIO%"=="mixed" set TAG_ARGS=--tags %SCENARIO%
 
@@ -62,27 +77,27 @@ echo  场景:      %SCENARIO%
 echo  并发用户:  %USERS%
 echo  启动速率:  %SPAWN_RATE%/s
 echo  持续时间:  %RUN_TIME%
-echo  目标:      %HOST%
+echo  目标:      %HOST%  (被测服务需以 RATE_LIMIT_ENABLED=false 启动)
 echo  HTML 报告: %HTML_REPORT%
 echo ============================================================
 
-"%VENV_LOCUST%" %COMMON_ARGS% %LOAD_ARGS% %TAG_ARGS% ^
-    --html "%HTML_REPORT%" ^
-    --csv "%CSV_PREFIX%"
+"%LOCUST_CMD%" %COMMON_ARGS% %LOAD_ARGS% %TAG_ARGS% --html "%HTML_REPORT%" --csv "%CSV_PREFIX%"
+set LOCUST_EXIT=%ERRORLEVEL%
 
-REM ---- 检查退出码 ----
-if errorlevel 1 (
+if not "%LOCUST_EXIT%"=="0" (
     echo.
-    echo [FAIL] locust 退出码 %errorlevel%
+    echo [FAIL] locust 退出码 %LOCUST_EXIT%
     echo   常见原因:
     echo     1. app 未启动 - 检查 http://localhost:8000/health/liveness
-    echo     2. DB/Redis 未就绪 - docker-compose up -d postgres redis
+    echo     2. 被限流 (失败详情里大量 429) - 用 RATE_LIMIT_ENABLED=false 重启 app
     echo     3. tag 不存在 - 检查 locustfile.py 和 scenarios/
-    exit /b %errorlevel%
+    echo   失败详情: %CSV_PREFIX%_failures.csv
+    exit /b %LOCUST_EXIT%
 )
 
 echo.
 echo [OK] 压测完成
 echo   HTML 报告: %HTML_REPORT%
 echo   CSV  文件: %CSV_PREFIX%_stats.csv / _failures.csv / _stats_history.csv
+echo   提示: locust 退出码为 0 不代表没有失败请求，请查看 _failures.csv
 endlocal

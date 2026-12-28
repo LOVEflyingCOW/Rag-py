@@ -1,269 +1,356 @@
-"""P1-O-1.3 · DDT 鉴权漏口子扫描
+"""P1-O-1.3 · DDT 鉴权扫描 — 每个接口 × 每类调用方, 断言「准确的」状态码
 
 ## 作用
-  自动从 OpenAPI schema 拿到所有「写接口」（POST/PUT/PATCH/DELETE），
-  不带 Authorization 发请求，断言 **绝对不能返回 200 OK**（也不能 500）。
+  从 OpenAPI schema (app.openapi()) 拿到全部接口, 逐个用几类调用方去打, 断言状态码和期望表 EXPECTED 完全一致:
+    - anon      匿名
+    - roleless  登录了、但一个角色都没有的用户 (权限默认拒绝): 受权限保护的接口必须是 403
+    - editor    普通 (非管理员) 登录用户: 只有管理员接口会探测它, 必须是 403
 
-  → 如果某个破坏性接口（DELETE/PUT/POST）匿名访问能 200，就是严重的安全漏洞。
+  以前这个扫描只看写接口的匿名调用, 并且 401 / 403 / 404 / 405 / 422 都算「通过」—— 接口漏了鉴权依赖、
+  或者鉴权之后才炸, 都发现不了。现在每个格子都是确定的数字:
+    - 匿名被拒的接口就是 401 (没给令牌); 「匿名可用、登录了要权限」的接口, 匿名拿到的是业务层的状态 (403 / 404)
+    - 期望表和 schema 必须一一对应: 新增接口没登记、或者登记了已经不存在的接口, 用例直接失败
 
-## 设计原则
-  - **通用化**：不写死路由列表，从 app.openapi() 动态提取，换 FastAPI 项目自动适配
-  - **白名单**：明确「设计上公开」的接口（auth/register, auth/login, integration/webhook 等）
-    放在 PUBLIC_DESIGN 白名单里跳过
-  - **path param 自动填充**：{kb_id}=1, {doc_id}=1, {token}="test" 等，
-    让请求能走到「鉴权检查」这一步，而不是被 path validation 拦成 422
-  - **用 api_client fixture**：复用 conftest.py 里已经 monkeypatch 过 Celery/Redis 的 api_client，
-    避免某些接口在鉴权失败前尝试连真 Redis/LLM 导致卡死
+## 探测时用的资源
+  路径参数指向「没有角色的那个用户自己的」知识库 / 文档 / 会话 / 集成渠道:
+    - 如果接口只校验了归属、没校验权限, 这个用户就会拿到 2xx —— 不会被「资源不存在」的 404 掩盖
+    - 匿名探测拿到的是「访问别人的私有资源」时的状态
 
 ## 运行方式
-  ```
-  cd backend
-  ..\venv\Scripts\python.exe -m pytest tests/integration/test_ddt_auth_scan.py -v
-  ```
-  这是日常基线测试（不像 Fuzz 那样慢），默认跑。
-
-## 通用化说明（新项目接入）
-  1. 复制本文件到 tests/integration/
-  2. 改 `from app.main import app` → `from your_project.main import app`
-  3. 改 PUBLIC_DESIGN 白名单，列出你项目里明确「无需鉴权」的写接口
-  4. 其他不用动，OpenAPI schema 自动拿到所有路由
+  cd backend && python -m pytest tests/integration/test_ddt_auth_scan.py -v
 """
+
 from __future__ import annotations
 
-import re
-from typing import Dict, List, Tuple
+import uuid
+
+from types import SimpleNamespace
 
 import pytest
-from starlette_testclient import TestClient as StarletteTestClient  # schemathesis 自带
 
-# Allure 可选依赖（没装时降级成 no-op，不影响测试逻辑）
-try:
-    import allure  # type: ignore
-    _HAS_ALLURE = True
-except ImportError:  # pragma: no cover
-    _HAS_ALLURE = False
+from sqlalchemy import select
 
-
-# ============================================================
-#  动态加载 OpenAPI schema（和 test_api_fuzz.py 同思路）
-# ============================================================
-from app.main import app as _app  # noqa: E402
-
-# 用同步 TestClient 打 /openapi.json 拿 schema dict
-_sync_client = StarletteTestClient(_app)
-_openapi_schema: Dict = _sync_client.get("/openapi.json").json()
+from app.core.security import create_access_token
+from app.main import app
+from app.models.entities import Conversation, Document, KnowledgeBase
+from app.services.webhook_tokens import create_channel
 
 
-# ============================================================
-#  白名单：设计上「明确公开」的写接口（不参与鉴权扫描）
-# ============================================================
-# 这些是登录前接口、对外公开接口、或 webhook token 自校验接口
-PUBLIC_DESIGN = {
-    # auth 组：登录前接口本就无鉴权
-    "/api/v1/auth/register",
-    "/api/v1/auth/login",
-    "/api/v1/auth/refresh",
-    # integration 组：对外公开 + webhook token 自校验
-    "/api/v1/integration/generic/{kb_id}/chat",
-    "/api/v1/integration/webhook/{token}",
-    # chat 组：设计上匿名可访问（前端无需登录即可问答）
-    "/api/v1/chat/message",
-    "/api/v1/chat/message/stream",
-    "/api/v1/chat/search/{kb_id}",
-    # embedding 组：内部工具接口（设计上公开，生产环境通过网关隔离）
-    "/api/v1/embeddings/encode",
-    "/api/v1/embeddings/encode-single",
-    "/api/v1/embeddings/similarity",
-    # retrieval search 接口：设计上匿名可访问（KB 公开属性决定能否搜）
-    "/api/v1/retrieval/search/{kb_id}",
-    "/api/v1/retrieval/index/clear-memory",
+HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+AUTH = "/api/v1/auth"
+API = "/api/v1"
+
+# 每个接口 → 每类调用方的准确状态码。没有写的调用方不探测。
+#   anon:      匿名
+#   roleless:  没有任何角色的登录用户
+#   editor:    普通登录用户 (非管理员), 只在管理员接口上探测
+EXPECTED = {
+    ("GET", "/"): {"anon": 200},
+    ("GET", "/api/v1/agent/"): {"anon": 401, "roleless": 403},
+    ("POST", "/api/v1/agent/run"): {"anon": 401, "roleless": 403},
+    ("GET", "/api/v1/agent/tools"): {"anon": 401, "roleless": 403},
+    ("POST", f"{AUTH}/login"): {"anon": 401},  # 公开接口: 错误的账号密码
+    ("POST", f"{AUTH}/logout"): {"anon": 401, "roleless": 200},  # 只要求登录 (注销自己的令牌)
+    ("GET", f"{AUTH}/me"): {"anon": 401, "roleless": 200},  # 只要求登录 (看自己的资料)
+    ("POST", f"{AUTH}/refresh"): {"anon": 401},  # 公开接口: 无效的 refresh token
+    ("POST", f"{AUTH}/register"): {"anon": 200},  # 公开接口: 合法的注册请求
+    ("GET", f"{API}/chat/"): {"anon": 200},
+    # 匿名可以问公开知识库; 私有知识库 → 业务层 403。登录了就必须有 chat:use
+    ("POST", f"{API}/chat/message"): {"anon": 403, "roleless": 403},
+    ("POST", f"{API}/chat/message/stream"): {"anon": 403, "roleless": 403},
+    ("GET", f"{API}/chat/provider"): {"anon": 200},
+    ("POST", f"{API}/chat/search/{{kb_id}}"): {"anon": 403, "roleless": 403},
+    ("GET", f"{API}/conversation"): {"anon": 401, "roleless": 403},
+    ("POST", f"{API}/conversation"): {"anon": 401, "roleless": 403},
+    ("GET", f"{API}/conversation/{{conv_id}}"): {"anon": 401, "roleless": 403},
+    ("DELETE", f"{API}/conversation/{{conv_id}}"): {"anon": 401, "roleless": 403},
+    # D13: embeddings 以前是匿名可调的; 现在只要登录 (M2-6 的验收标准就是匿名 401)
+    ("POST", f"{API}/embeddings/encode"): {"anon": 401, "roleless": 200},
+    ("POST", f"{API}/embeddings/encode-single"): {"anon": 401, "roleless": 200},
+    ("POST", f"{API}/embeddings/similarity"): {"anon": 401, "roleless": 200},
+    ("GET", f"{API}/embeddings/status"): {"anon": 401, "roleless": 200},
+    ("GET", f"{API}/integration/"): {"anon": 200},
+    # 令牌管理是对知识库的管理操作: 没有角色的用户不该能给自己的库签发 / 查看 / 吊销 webhook 令牌
+    ("GET", f"{API}/integration/channels/{{kb_id}}"): {"anon": 401, "roleless": 403},
+    ("DELETE", f"{API}/integration/channels/{{kb_id}}/{{channel_id}}"): {"anon": 401, "roleless": 403},
+    ("GET", f"{API}/integration/generate-token/{{kb_id}}"): {"anon": 401, "roleless": 403},
+    # 和 /chat/message 同类: 匿名只能问公开库; 登录了就必须有 chat:use
+    ("POST", f"{API}/integration/generic/{{kb_id}}/chat"): {"anon": 403, "roleless": 403},
+    ("POST", f"{API}/integration/webhook/{{token}}"): {"anon": 401},  # 令牌自校验: 无效令牌
+    # 匿名只能看到公开的知识库
+    ("GET", f"{API}/knowledge-bases"): {"anon": 200, "roleless": 403},
+    ("POST", f"{API}/knowledge-bases"): {"anon": 401, "roleless": 403},
+    ("GET", f"{API}/knowledge-bases/{{kb_id}}"): {"anon": 404, "roleless": 403},
+    ("PUT", f"{API}/knowledge-bases/{{kb_id}}"): {"anon": 401, "roleless": 403},
+    ("DELETE", f"{API}/knowledge-bases/{{kb_id}}"): {"anon": 401, "roleless": 403},
+    ("GET", f"{API}/knowledge-bases/{{kb_id}}/documents"): {"anon": 403, "roleless": 403},
+    ("POST", f"{API}/knowledge-bases/{{kb_id}}/documents"): {"anon": 401, "roleless": 403},
+    ("POST", f"{API}/knowledge-bases/{{kb_id}}/documents/search"): {"anon": 403, "roleless": 403},
+    ("GET", f"{API}/knowledge-bases/{{kb_id}}/documents/{{doc_id}}"): {"anon": 404, "roleless": 403},
+    ("DELETE", f"{API}/knowledge-bases/{{kb_id}}/documents/{{doc_id}}"): {"anon": 401, "roleless": 403},
+    ("GET", f"{API}/knowledge-bases/{{kb_id}}/documents/{{doc_id}}/chunks"): {"anon": 404, "roleless": 403},
+    ("GET", f"{API}/oauth/status"): {"anon": 200},
+    ("POST", f"{API}/oauth/token"): {"anon": 400},  # 公开接口: 无效的授权码
+    ("GET", f"{API}/oauth/{{provider}}/callback"): {"anon": 400},  # 公开接口: 无效的 state
+    ("GET", f"{API}/oauth/{{provider}}/login"): {"anon": 400},  # provider 没配置 client id
+    ("POST", f"{API}/retrieval/index/clear-memory"): {"anon": 401, "roleless": 403, "editor": 403},  # 管理员
+    # 索引管理是对知识库的管理操作, 不只是「登录 + 归属」
+    ("GET", f"{API}/retrieval/index/{{kb_id}}"): {"anon": 401, "roleless": 403},
+    ("DELETE", f"{API}/retrieval/index/{{kb_id}}"): {"anon": 401, "roleless": 403},
+    ("POST", f"{API}/retrieval/index/{{kb_id}}/flush"): {"anon": 401, "roleless": 403},
+    ("POST", f"{API}/retrieval/index/{{kb_id}}/rebuild"): {"anon": 401, "roleless": 403},
+    ("POST", f"{API}/retrieval/search/{{kb_id}}"): {"anon": 403, "roleless": 403},
+    ("GET", f"{API}/retrieval/stats/{{kb_id}}"): {"anon": 403, "roleless": 403},
+    ("GET", f"{API}/retrieval/status"): {"anon": 401, "roleless": 403, "editor": 403},  # 管理员
+    # 探针不限流、不需要登录; readiness 在 Redis 不可达时是 503 (见 app.api.health.readiness)
+    ("GET", "/health"): {"anon": 200},
+    ("GET", "/health/liveness"): {"anon": 200},
+    ("GET", "/health/ping"): {"anon": 200},
+    ("GET", "/health/readiness"): {"anon": 503},
 }
 
-WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# ============================================================
+#  fixture
+# ============================================================
 
 
-def _fill_path_params(path: str) -> str:
-    """把 {kb_id} / {doc_id} / {token} 等 path param 填成合理占位值。
+@pytest.fixture(autouse=True)
+def _oauth_unconfigured(monkeypatch):
+    """没配 client id 的 provider: /oauth/{provider}/login 是 400 (不依赖运行环境里有没有配 OAuth)"""
+    from app.api.v1.oauth import PROVIDERS
 
-    原则：填一个「能通过 path 校验、走到鉴权检查」的值。
-      - {kb_id} / {doc_id} / {conv_id} → 1（整数，DB 可能没有但鉴权会先拦）
-      - {token} → "test-token"（字符串）
-      - {provider} → "github"（OAuth provider 名）
-    """
-    # 先替换 provider（避免被通用 id 规则误填成 1）
-    path = path.replace("{provider}", "github")
-    # 再替换 token
-    path = path.replace("{token}", "test-token")
-    # 通用：所有剩余的 {xxx_id} 都填 1
-    path = re.sub(r"\{[^}]+_id\}", "1", path)
-    # 兜底：其他没匹配到的 path param 填 "test"
-    path = re.sub(r"\{[^}]+\}", "test", path)
-    return path
+    for config in PROVIDERS.values():
+        monkeypatch.setitem(config, "client_id", "")
 
 
-def _collect_write_endpoints() -> List[Tuple[str, str]]:
-    """从 OpenAPI schema 收集所有写接口（method + path），返回 [(method, path), ...]"""
-    endpoints: List[Tuple[str, str]] = []
-    paths = _openapi_schema.get("paths", {})
-    for path, methods in paths.items():
-        # 跳过白名单
-        if path in PUBLIC_DESIGN:
-            continue
-        for method, spec in methods.items():
-            method_upper = method.upper()
-            if method_upper not in WRITE_METHODS:
-                continue
-            endpoints.append((method_upper, path))
-    return endpoints
-
-
-# 收集到的所有写接口（模块级，pytest parametrize 时只跑一次收集）
-_WRITE_ENDPOINTS = _collect_write_endpoints()
+@pytest.fixture
+async def roleless_resources(db_session, roleless_user):
+    """没有角色的用户「自己的」资源: 私有知识库 + 一篇文档 + 一个会话 + 一条集成渠道"""
+    kb = KnowledgeBase(name="scan roleless kb", user_id=roleless_user.id, is_public=False, status="active")
+    db_session.add(kb)
+    await db_session.flush()
+    doc = Document(knowledge_base_id=kb.id, filename="scan.txt", file_type="txt", file_size=10, status="processed")
+    conversation = Conversation(user_id=roleless_user.id, knowledge_base_id=kb.id, title="scan")
+    db_session.add_all([doc, conversation])
+    await db_session.flush()
+    channel, _raw_token = await create_channel(db_session, kb.id, "generic_http", created_by=roleless_user.id)
+    await db_session.commit()
+    return SimpleNamespace(user=roleless_user, kb=kb, doc=doc, conversation=conversation, channel=channel)
 
 
 # ============================================================
-#  已知安全漏洞清单（xfail 标记，不阻塞基线，但报告里突出显示）
-# ============================================================
-# 格式: (method, path) → (issue_description, severity)
-#
-# 为什么用 xfail 而不是直接 FAIL：
-#   1. 测试平台的目标是「发现问题」，不是「阻塞开发」—— 发现的漏洞属于业务代码问题，
-#      不是测试平台的问题，不应该让测试平台基线变红
-#   2. xfail 模式下，如果开发者修复了漏洞（接口开始返回 401/403），
-#      xfail 会变成 xpass（strict=True 时会 FAIL），提醒开发者「漏洞已修复，请删除 xfail 标记」
-#   3. 这样测试平台本身永远 green，漏洞修复进度通过 xfail→xpass 转换追踪
-#
-# 严重度:
-#   CRITICAL: 破坏性操作（DELETE/PUT）匿名可执行，数据丢失风险
-#   HIGH:     写操作（POST）匿名可执行，数据写入风险
-#   MEDIUM:   非破坏性操作匿名可执行，信息泄露风险
-#
-# 📜 历史记录（已修复，从 dict 删除）：
-#   2026-08-17 发现 + 2026-08-17 修复（TD-5）：
-#     - ("DELETE", "/api/v1/retrieval/index/{kb_id}"): CRITICAL
-#         原因: 完全没加 Depends(get_current_user)
-#         修复: retrieval.py:122 加 user: CurrentUser = Depends(get_current_user)
-#     - ("POST", "/api/v1/retrieval/index/{kb_id}/flush"): HIGH
-#         原因: 用 get_current_user_optional 形同虚设，函数体未用 user
-#         修复: retrieval.py:104 改成 get_current_user 强制鉴权
-#     - ("DELETE", "/api/v1/conversation/{conv_id}"): HIGH
-#         原因: get_current_user_optional + return code=401 anti-pattern（HTTP 仍 200）
-#         修复: conversation.py:136 改成 get_current_user，删 if user is None 分支
-#   删除后这 3 条用例从 XFAIL 变成正常 PASS，验证修复生效；
-#   如果以后有人回退修复（删了 Depends），用例会直接 FAIL（不再 xfail 兜底）。
-KNOWN_SECURITY_ISSUES: Dict[Tuple[str, str], Tuple[str, str]] = {}
-
-
-def _is_known_issue(method: str, path: str) -> bool:
-    """检查某个接口是否是已知安全漏洞"""
-    return (method, path) in KNOWN_SECURITY_ISSUES
-
-
-# ============================================================
-#  测试主体
+#  请求构造
 # ============================================================
 
-@pytest.mark.parametrize(
-    "method, path",
-    _WRITE_ENDPOINTS,
-    ids=[f"{m} {p}" for m, p in _WRITE_ENDPOINTS],
-)
-@pytest.mark.asyncio
-async def test_write_endpoint_rejects_anonymous(api_client, method: str, path: str):
-    """所有写接口（POST/PUT/PATCH/DELETE）匿名访问必须不能返回 200。
 
-    断言规则：
-      - 401 Unauthorized: ✅ 最理想（显式鉴权检查拦住）
-      - 403 Forbidden: ✅ 鉴权层拦住（可能有其他权限校验）
-      - 404 Not Found: ✅ 不泄露资源存在性（防 IDOR 的安全设计）
-      - 422 Unprocessable: ⚠️ schema validation 拦住了（body 必填字段没传），
-                          说明鉴权没拦住但有别的拦截，不 FAIL 但要看 allure 报告
-      - 405 Method Not Allowed: ✅ 路由根本不存在（可能是 schema 过时）
-      - 200 OK: ❌ **严重安全漏洞**，匿名能执行破坏性操作
-      - 500 Internal Server Error: ❌ 接口直接抛异常，可能是没鉴权导致后续逻辑炸了
-
-    ⚠️ 422 单独处理：有些接口（如 POST /documents）必传 multipart/form-data，
-       匿名发空 body 会先被 schema validation 拦成 422 而不是 401。
-       这是 FastAPI 的行为（schema validation 在 dependency injection 之前）。
-       → 我们不 FAIL，但会在 allure 报告里标记为 "schema validation 先于鉴权"。
-
-    ⚠️ 已知漏洞用 pytest.xfail 标记（不阻塞基线，但报告里突出显示）：
-       修复后 xfail→xpass，strict=True 会 FAIL 提醒开发者「漏洞已修复，请删除 xfail 标记」
-    """
-    filled_path = _fill_path_params(path)
-
-    # 已知漏洞：xfail 标记（不阻塞基线，但报告里显示）
-    is_known = _is_known_issue(method, path)
-    if is_known:
-        issue_desc, severity = KNOWN_SECURITY_ISSUES[(method, path)]
-        # 在 allure 报告里标注已知漏洞
-        if _HAS_ALLURE:
-            allure.attach(
-                f"已知安全漏洞 [{severity}]: {issue_desc}\n"
-                f"接口: {method} {path}\n"
-                f"状态: xfail（预期失败，不阻塞基线）\n"
-                f"修复后: 删除 KNOWN_SECURITY_ISSUES 里这条记录，xfail 会变成 xpass",
-                name="known_security_issue",
-                attachment_type=allure.attachment_type.TEXT,
-            )
-
-    # 用 api_client fixture（已 monkeypatch Celery/Redis，避免卡死）
-    response = await api_client.request(method, filled_path)
-
-    status = response.status_code
-
-    # 200 = 严重安全漏洞（匿名能执行破坏性操作）
-    if status == 200:
-        if is_known:
-            # 已知漏洞：xfail 而不是 FAIL
-            pytest.xfail(
-                f"已知安全漏洞 [{severity}]: {method} {filled_path} 匿名访问返回 200。"
-                f" {issue_desc}"
-            )
-        else:
-            # 新发现漏洞：FAIL
-            pytest.fail(
-                f"安全漏洞: {method} {filled_path} 匿名访问返回 200 OK！"
-                f" 该写接口可能忘记加 Depends(get_current_user) 鉴权。"
-                f" 如果确认是设计上公开，加到 PUBLIC_DESIGN 白名单；"
-                f" 如果是漏洞，修复后加到 KNOWN_SECURITY_ISSUES。",
-                pytrace=False,
-            )
-
-    # 500 = 接口直接抛异常（可能鉴权没拦住，后续逻辑访问了 user.xxx 属性导致 AttributeError）
-    if status == 500:
-        if is_known:
-            pytest.xfail(
-                f"已知接口异常 [{severity}]: {method} {filled_path} 匿名访问返回 500。"
-                f" {issue_desc}"
-            )
-        else:
-            pytest.fail(
-                f"接口异常: {method} {filled_path} 匿名访问返回 500。"
-                f" 可能是鉴权没拦住，后续逻辑访问了 user.xxx 属性导致 AttributeError。",
-                pytrace=False,
-            )
-
-    # 其他状态码都算可接受（401/403/404/405/422）
-    # 如果是已知漏洞但现在返回 401/403 了 → 说明漏洞已修复！
-    # strict xfail 会把这个变成 XPASS → FAIL，提醒开发者删 xfail 标记
-
-
-def test_write_endpoints_collected():
-    """smoke 测试：确保 DDT 至少收集到了一些写接口（防止 schema 加载失败导致 0 用例）"""
-    assert len(_WRITE_ENDPOINTS) > 0, "OpenAPI schema 没收集到任何写接口，可能是 schema 加载失败"
-    # 至少应该有 10 个写接口（一个正常 FastAPI 项目）
-    assert len(_WRITE_ENDPOINTS) >= 10, (
-        f"只收集到 {len(_WRITE_ENDPOINTS)} 个写接口，预期 ≥ 10。"
-        f" 检查 PUBLIC_DESIGN 白名单是否过宽。"
+def _url(path: str, r) -> str:
+    """把路径参数换成 roleless_resources 里的资源 id"""
+    return path.format(
+        kb_id=r.kb.id,
+        doc_id=r.doc.id,
+        conv_id=r.conversation.id,
+        channel_id=r.channel.id,
+        provider="github",
+        token="invalid-token",
     )
 
 
-def test_known_auth_endpoints_in_collection():
-    """验证已知的「应该鉴权」接口都在收集列表里（防止 schema 加载失败漏掉）"""
-    paths = {p for _, p in _WRITE_ENDPOINTS}
-    # auth/logout, auth/me (GET 不算写接口，但 POST /logout 算)
-    assert "/api/v1/auth/logout" in paths, "auth/logout 应该在写接口列表里"
-    # knowledge-bases POST/PUT/DELETE
-    assert "/api/v1/knowledge-bases" in paths, "POST /knowledge-bases 应该在写接口列表里"
-    assert "/api/v1/knowledge-bases/{kb_id}" in paths, "PUT/DELETE /knowledge-bases/{kb_id} 应该在写接口列表里"
+def _request_kwargs(method: str, path: str, r) -> dict:
+    """让请求「能通过参数校验、走到鉴权 / 业务逻辑」: 需要请求体 / 查询参数的接口在这里给全"""
+    kb_id = r.kb.id
+    json_body = {
+        ("POST", f"{AUTH}/register"): {
+            "username": "scan_%s" % uuid.uuid4().hex[:12],
+            "password": "Test123456",
+            "confirm_password": "Test123456",
+        },
+        ("POST", f"{AUTH}/login"): {"username": "no-such-user", "password": "WrongPassword!1"},
+        ("POST", f"{AUTH}/refresh"): {"refresh_token": "x" * 40},
+        ("POST", f"{AUTH}/logout"): {},
+        ("POST", f"{API}/oauth/token"): {"code": "x" * 43},
+        ("POST", f"{API}/chat/message"): {"knowledge_base_id": kb_id, "message": "你好"},
+        ("POST", f"{API}/chat/message/stream"): {"knowledge_base_id": kb_id, "message": "你好"},
+        ("POST", f"{API}/chat/search/{{kb_id}}"): {"query_text": "你好"},
+        ("POST", f"{API}/retrieval/search/{{kb_id}}"): {"query_text": "你好"},
+        ("POST", f"{API}/retrieval/index/clear-memory"): {},
+        ("POST", f"{API}/retrieval/index/{{kb_id}}/flush"): {},
+        ("POST", f"{API}/retrieval/index/{{kb_id}}/rebuild"): {},
+        ("POST", f"{API}/knowledge-bases"): {"name": "scan kb"},
+        ("PUT", f"{API}/knowledge-bases/{{kb_id}}"): {"name": "renamed"},
+        ("POST", f"{API}/embeddings/encode"): {"texts": ["你好"]},
+        ("POST", f"{API}/embeddings/encode-single"): {"text": "你好"},
+        ("POST", f"{API}/embeddings/similarity"): {"text_a": "你好", "text_b": "世界"},
+        ("POST", f"{API}/agent/run"): {"query": "你好", "knowledge_base_id": kb_id},
+        ("POST", f"{API}/conversation"): {"title": "scan"},
+        ("POST", f"{API}/integration/generic/{{kb_id}}/chat"): {"query": "你好"},
+    }.get((method, path))
+    params = {
+        f"{API}/knowledge-bases/{{kb_id}}/documents/search": {"query": "你好", "top_k": 5},
+        f"{API}/oauth/{{provider}}/callback": {"code": "provider-code", "state": "some-state"},
+        f"{API}/integration/generate-token/{{kb_id}}": {"channel": "generic_http"},
+    }.get(path)
+    kwargs = {"params": params}
+    if (method, path) == ("POST", f"{API}/knowledge-bases/{{kb_id}}/documents"):
+        kwargs["files"] = {"file": ("scan.txt", b"hello world", "text/plain")}
+    else:
+        kwargs["json"] = json_body
+    return kwargs
+
+
+def _schema_operations() -> list:
+    return sorted(
+        (method.upper(), path)
+        for path, methods in app.openapi()["paths"].items()
+        for method in methods
+        if method.lower() in HTTP_METHODS
+    )
+
+
+_CASES = sorted((method, path, caller) for (method, path), expectations in EXPECTED.items() for caller in expectations)
+
+
+# ============================================================
+#  期望表本身
+# ============================================================
+
+# 设计上「不需要登录」的接口 (匿名可以到达业务逻辑); 其余接口都必须写明「没有角色的用户」拿到什么
+PUBLIC_OPERATIONS = {
+    ("GET", "/"),
+    ("GET", "/health"),
+    ("GET", "/health/liveness"),
+    ("GET", "/health/ping"),
+    ("GET", "/health/readiness"),
+    ("GET", f"{API}/chat/"),
+    ("GET", f"{API}/chat/provider"),
+    ("GET", f"{API}/integration/"),
+    ("GET", f"{API}/oauth/status"),
+    ("GET", f"{API}/oauth/{{provider}}/callback"),
+    ("GET", f"{API}/oauth/{{provider}}/login"),
+    ("POST", f"{API}/oauth/token"),
+    ("POST", f"{API}/integration/webhook/{{token}}"),
+    ("POST", f"{AUTH}/login"),
+    ("POST", f"{AUTH}/refresh"),
+    ("POST", f"{AUTH}/register"),
+}
+
+
+def test_expectation_table_matches_the_schema_exactly():
+    """期望表和 OpenAPI schema 一一对应: 新接口必须登记它的鉴权预期, 删掉的接口要一并从表里删"""
+    assert _schema_operations() == sorted(EXPECTED)
+    assert len(EXPECTED) >= 50
+    # 匿名调用覆盖全部接口 (以前只看写接口)
+    assert all("anon" in expectations for expectations in EXPECTED.values())
+    assert PUBLIC_OPERATIONS.issubset(EXPECTED)
+
+
+def test_every_non_public_operation_declares_the_roleless_caller():
+    """公开接口之外, 每个接口都要写明「没有角色的用户」会拿到什么 —— 少写一个都会在这里失败"""
+    undeclared = sorted(key for key in EXPECTED if key not in PUBLIC_OPERATIONS and "roleless" not in EXPECTED[key])
+    assert undeclared == []
+    # 公开接口不要求登录, 所以也不会对「没有角色的用户」有什么特殊的拒绝
+    assert all("roleless" not in EXPECTED[key] for key in PUBLIC_OPERATIONS)
+
+
+# ============================================================
+#  扫描主体
+# ============================================================
+
+
+@pytest.mark.parametrize("method, path, caller", _CASES, ids=[f"{m} {p} [{c}]" for m, p, c in _CASES])
+async def test_caller_gets_exactly_the_expected_status(api_client, roleless_resources, test_user, method, path, caller):
+    expected = EXPECTED[(method, path)][caller]
+    if caller == "anon":
+        headers = None
+    elif caller == "roleless":
+        headers = roleless_resources.user.auth_headers
+    else:
+        headers = test_user.auth_headers
+
+    resp = await api_client.request(
+        method, _url(path, roleless_resources), headers=headers, **_request_kwargs(method, path, roleless_resources)
+    )
+
+    assert resp.status_code == expected, "%s %s: %s 应该是 %d, 实际 %d %s" % (
+        method,
+        path,
+        caller,
+        expected,
+        resp.status_code,
+        resp.text[:300],
+    )
+
+
+# ============================================================
+#  扫描之外的行为断言 (状态码对了还不够的几处)
+# ============================================================
+
+
+async def test_anonymous_kb_list_hides_private_knowledge_bases(api_client, roleless_resources):
+    """匿名列表是 200, 但里面不能有私有知识库"""
+    resp = await api_client.get(f"{API}/knowledge-bases")
+
+    assert resp.status_code == 200
+    assert resp.json()["data"] == {"items": [], "total": 0, "page": 1, "page_size": 20}
+
+
+async def test_roleless_user_me_returns_their_own_profile(api_client, roleless_resources):
+    resp = await api_client.get(f"{AUTH}/me", headers=roleless_resources.user.auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.json()["data"]["username"] == roleless_resources.user.username
+
+
+async def test_admin_claim_in_a_token_does_not_grant_admin(
+    api_client, db_session, roleless_resources, test_user, test_kb
+):
+    """JWT 里的 roles 只是展示用, 权限以数据库为准 (user_roles / users.is_admin)。
+
+    一个既没有 admin 角色、也不是管理员的用户, 即使拿着一个 roles=["admin"] 的令牌
+    (比如被撤权之前签发的、还没过期的令牌), 也不能通过管理员接口和权限检查, 更删不掉别人的知识库。
+    """
+    forged = {
+        "Authorization": "Bearer "
+        + create_access_token(roleless_resources.user.id, roleless_resources.user.username, ["admin"])
+    }
+
+    admin_only = await api_client.get(f"{API}/retrieval/status", headers=forged)
+    create_kb = await api_client.post(f"{API}/knowledge-bases", json={"name": "forged admin"}, headers=forged)
+    delete_others_kb = await api_client.delete(f"{API}/knowledge-bases/{test_kb.id}", headers=forged)
+
+    assert admin_only.status_code == 403, admin_only.text
+    assert create_kb.status_code == 403, create_kb.text
+    assert delete_others_kb.status_code == 403, delete_others_kb.text
+    assert (
+        await db_session.execute(select(KnowledgeBase.id).where(KnowledgeBase.id == test_kb.id))
+    ).first() is not None
+
+
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("POST", f"{API}/knowledge-bases", {"name": "forged editor"}),
+        ("POST", f"{API}/knowledge-bases/{{kb_id}}/documents", None),
+        ("GET", f"{API}/conversation", None),
+        ("POST", f"{API}/agent/run", {"query": "你好", "knowledge_base_id": "{kb_id}"}),
+        ("POST", f"{API}/chat/message", {"knowledge_base_id": "{kb_id}", "message": "你好"}),
+    ],
+)
+async def test_role_claim_in_a_token_does_not_grant_permissions(api_client, roleless_resources, method, path, body):
+    """没有角色的用户拿着 roles=["editor"] 的令牌: 权限检查看的是 user_roles, 一律 403"""
+    forged = {
+        "Authorization": "Bearer "
+        + create_access_token(roleless_resources.user.id, roleless_resources.user.username, ["editor"])
+    }
+    url = path.format(kb_id=roleless_resources.kb.id)
+    json_body = body
+    if isinstance(body, dict):
+        json_body = {
+            key: value.format(kb_id=roleless_resources.kb.id) if isinstance(value, str) else value
+            for key, value in body.items()
+        }
+    kwargs = {"files": {"file": ("scan.txt", b"hello world", "text/plain")}} if body is None else {"json": json_body}
+
+    resp = await api_client.request(method, url, headers=forged, **kwargs)
+
+    assert resp.status_code == 403, resp.text

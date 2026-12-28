@@ -1,35 +1,57 @@
-# Python 缓存文件
+# ============================================================
+#  RAG-PY .gitignore
+#  原则: 本地配置、本地数据、缓存和生成物都不入库。模板文件 (.env.example) 入库。
+# ============================================================
+
+# ---- Python ----
 __pycache__/
 *.py[cod]
 *$py.class
-# 虚拟环境
-env/
-venv/
-venv/
-# 构建和分发
-build/
-dist/
 *.egg-info/
 eggs/
-# 日志文件
+build/
+dist/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+
+# ---- 本地配置 (口令 / 密钥只放这里; 模板是 .env.example) ----
+.env
+.env.*
+!.env.example
+!*.env.example
+
+# ---- 本地数据: 开发库、上传文件、日志、旧的向量索引 ----
+backend/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
 *.log
-# 单元测试和覆盖率报告
-tox/
-nox/
-coverage
-pytest_cache/
-htmlcov/
-reports/
+*.vecstore
+*.vecstore.faiss
+
+# ---- 测试 / 工具的缓存和报告 ----
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
 .coverage
 .coverage.*
 coverage.xml
-*.cover
-.mypy_cache/
-.ruff_cache/
-# Jupyter Notebook 检查点
-ipynb_checkpoints/
-# IDE 配置文件
-idea/
-vscode/
-# 本地环境变量文件
-env
+htmlcov/
+reports/
+allure-results/
+
+# ---- Jupyter ----
+.ipynb_checkpoints/
+
+# ---- IDE / 系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

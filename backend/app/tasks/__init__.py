@@ -6,8 +6,9 @@
   - document_tasks.process_document: 文档向量化异步处理
 """
 
-from .audit_tasks import write_audit_log, cleanup_old_audit_logs
+from .audit_tasks import cleanup_old_audit_logs, write_audit_log
 from .document_tasks import process_document
+
 
 __all__ = [
     "write_audit_log",

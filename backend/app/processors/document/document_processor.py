@@ -1,24 +1,62 @@
-"""Document Processor - 文本提取与智能分块
+"""Document Processor - 文本提取与分块
 
-不依赖大型外部库（如 pdfplumber/python-docx 等），实现基础可用的版本：
-- .txt / .md: 直接读取
-- .pdf: 使用基本的文本提取（若有库可用则尝试，否则读原始字节）
-- 其他格式: 尝试作为纯文本处理
+- .txt / .md / .log: 直接读取 (UTF-8, 退回 GBK)
+- .pdf:  pypdf (或 pdfplumber)
+- .docx: python-docx
+- .html / .htm, .json, .csv: 去标签 / 格式化后当文本
+- 其它后缀: 不接受 (见 SUPPORTED_EXTENSIONS)
+
+提取不出来的时候明确报错 (DocumentExtractionError), 不再把原始字节或一句占位话当成正文 ——
+以前解析不了的 PDF 会把二进制垃圾、Word 会把「[Word 文档 - 请先转换…]」这句话拿去分块、建索引。
 """
+
 from __future__ import annotations
 
+import csv
+import json
 import os
 import re
+
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 
 SUPPORTED_EXTENSIONS = {
-    ".txt", ".text", ".md", ".markdown",
-    ".pdf", ".doc", ".docx", ".rtf",
-    ".html", ".htm", ".json", ".csv",
+    ".txt",
+    ".text",
+    ".md",
+    ".markdown",
+    ".pdf",
+    ".docx",
+    ".rtf",
+    ".html",
+    ".htm",
+    ".json",
+    ".csv",
     ".log",
 }
+
+# 正文里「可读字符」至少要占这个比例, 否则认为提取出来的是乱码 / 二进制垃圾
+_MIN_READABLE_RATIO = 0.6
+
+_TYPE_BY_EXTENSION = {
+    ".txt": "text",
+    ".text": "text",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".log": "log",
+    ".pdf": "pdf",
+    ".docx": "word",
+    ".rtf": "rich_text",
+    ".html": "html",
+    ".htm": "html",
+    ".json": "json",
+    ".csv": "csv",
+}
+
+
+class DocumentExtractionError(ValueError):
+    """无法从文件里提取出可用的文本 (缺解析库、扫描件、二进制内容、不支持的类型)"""
 
 
 class DocumentProcessor:
@@ -33,173 +71,159 @@ class DocumentProcessor:
     # ============================================================
     @staticmethod
     def detect_file_type(filepath: str) -> str:
-        """根据扩展名检测文件类型"""
-        ext = Path(filepath).suffix.lower()
-        type_map = {
-            ".txt": "text",
-            ".text": "text",
-            ".md": "markdown",
-            ".markdown": "markdown",
-            ".pdf": "pdf",
-            ".doc": "word",
-            ".docx": "word",
-            ".rtf": "rich_text",
-            ".html": "html",
-            ".htm": "html",
-            ".json": "json",
-            ".csv": "csv",
-            ".log": "log",
-        }
-        return type_map.get(ext, "unknown")
+        """根据扩展名检测文件类型; 不支持的类型返回 "unknown" """
+        return _TYPE_BY_EXTENSION.get(Path(filepath).suffix.lower(), "unknown")
 
     @staticmethod
     def is_supported(filepath: str) -> bool:
         """检查文件是否支持处理"""
         return Path(filepath).suffix.lower() in SUPPORTED_EXTENSIONS
 
+    @staticmethod
+    def unsupported_reason(filename: str) -> Optional[str]:
+        """文件名对应的后缀不支持时返回说明; 支持时返回 None (没有后缀的当 .txt)"""
+        suffix = Path(filename or "").suffix.lower()
+        if not suffix:
+            return None
+        if suffix in SUPPORTED_EXTENSIONS:
+            return None
+        return "不支持的文件类型 '%s'，支持的类型: %s" % (suffix, " ".join(sorted(SUPPORTED_EXTENSIONS)))
+
     # ============================================================
     # 文本提取
     # ============================================================
     def extract_text(self, filepath: str, file_type: Optional[str] = None) -> str:
-        """从文件中提取纯文本内容"""
+        """从文件中提取纯文本内容
+
+        Raises:
+            FileNotFoundError: 文件不存在
+            DocumentExtractionError: 类型不支持、缺解析库、提取不出可读文本
+        """
         if not os.path.isfile(filepath):
             raise FileNotFoundError("文件不存在: %s" % filepath)
 
         if file_type is None:
             file_type = self.detect_file_type(filepath)
 
-        if file_type in ("text", "markdown", "log"):
-            return self._extract_text_plain(filepath)
-        elif file_type == "pdf":
-            return self._extract_text_pdf(filepath)
-        elif file_type == "word":
-            return self._extract_text_word(filepath)
-        elif file_type == "html":
-            return self._extract_text_html(filepath)
-        elif file_type == "json":
-            return self._extract_text_json(filepath)
-        elif file_type == "csv":
-            return self._extract_text_csv(filepath)
-        else:
-            return self._extract_text_plain(filepath)
+        extractors: Dict[str, Callable[[str], str]] = {
+            "text": self._extract_text_plain,
+            "markdown": self._extract_text_plain,
+            "log": self._extract_text_plain,
+            "pdf": self._extract_text_pdf,
+            "word": self._extract_text_word,
+            "rich_text": self._extract_text_plain,
+            "html": self._extract_text_html,
+            "json": self._extract_text_json,
+            "csv": self._extract_text_csv,
+        }
+        extractor = extractors.get(file_type)
+        if extractor is None:
+            raise DocumentExtractionError(
+                "不支持的文件类型 '%s'，支持的类型: %s" % (file_type, " ".join(sorted(SUPPORTED_EXTENSIONS)))
+            )
+        return self._assert_readable(self._clean_text(extractor(filepath)), filepath)
 
     def _extract_text_plain(self, filepath: str) -> str:
-        """处理纯文本文件"""
+        """处理纯文本文件 (也用于 .rtf 等没有专用解析器的文本类格式)"""
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
+            with open(filepath, encoding="utf-8") as f:
                 content = f.read()
         except UnicodeDecodeError:
-            with open(filepath, "r", encoding="gbk", errors="ignore") as f:
+            with open(filepath, encoding="gbk", errors="ignore") as f:
                 content = f.read()
-        return self._clean_text(content)
+        return content
 
     def _extract_text_pdf(self, filepath: str) -> str:
-        """处理 PDF —— 先尝试 pypdf/pdfplumber，否则回退"""
-        # 尝试用 pypdf 读取
+        """处理 PDF —— 用 pypdf, 没装就试 pdfplumber; 都没有就明确报错"""
+        text_parts: List[str] = []
         try:
             from pypdf import PdfReader
+
             reader = PdfReader(filepath)
-            text_parts = []
             for page in reader.pages:
                 try:
                     text = page.extract_text()
-                    if text:
-                        text_parts.append(text)
-                except Exception:
+                except Exception:  # 单页损坏不影响其它页
                     continue
-            if text_parts:
-                return self._clean_text("\n".join(text_parts))
-        except Exception:
-            pass
+                if text:
+                    text_parts.append(text)
+        except ImportError:
+            try:
+                import pdfplumber
 
-        # 尝试 pdfplumber
-        try:
-            import pdfplumber
-            text_parts = []
-            with pdfplumber.open(filepath) as pdf:
-                for page in pdf.pages:
-                    try:
-                        text = page.extract_text()
+                with pdfplumber.open(filepath) as pdf:
+                    for page in pdf.pages:
+                        try:
+                            text = page.extract_text()
+                        except Exception:
+                            continue
                         if text:
                             text_parts.append(text)
-                    except Exception:
-                        continue
-            if text_parts:
-                return self._clean_text("\n".join(text_parts))
-        except Exception:
-            pass
+            except ImportError:
+                raise DocumentExtractionError("解析 PDF 需要 pypdf，请先安装: pip install pypdf") from None
+        except DocumentExtractionError:
+            raise
+        except Exception as exc:
+            raise DocumentExtractionError("PDF 无法读取 (%s: %s)" % (type(exc).__name__, str(exc)[:200])) from exc
 
-        # 回退: 从 PDF 中提取可读文本（去除 PDF 二进制标记）
-        try:
-            with open(filepath, "rb") as f:
-                raw = f.read()
-            text = raw.decode("utf-8", errors="ignore")
-            # 去除 PDF 操作符和二进制标记
-            text = re.sub(r"[A-Za-z]+\s*\[.*?\]\s*TJ?", "", text)
-            text = re.sub(r"<<.*?>>", "", text, flags=re.DOTALL)
-            text = re.sub(r"/[A-Za-z0-9_]+", "", text)
-            return self._clean_text(text)
-        except Exception:
-            return "[PDF 文件 - 无法自动提取文本，请先转换为纯文本格式]"
+        if not text_parts:
+            raise DocumentExtractionError("PDF 里没有可提取的文字 (可能是扫描件 / 图片 PDF)，请先做 OCR")
+        return "\n".join(text_parts)
 
     def _extract_text_word(self, filepath: str) -> str:
-        """处理 Word 文档 —— 先尝试 python-docx，否则回退"""
+        """处理 Word (.docx) —— 需要 python-docx"""
+        if Path(filepath).suffix.lower() == ".doc":
+            raise DocumentExtractionError("不支持旧版 .doc，请先在 Word 里另存为 .docx")
         try:
-            import docx
-            doc = docx.Document(filepath)
-            text_parts = [paragraph.text for paragraph in doc.paragraphs if paragraph.text.strip()]
+            import docx  # type: ignore
+        except ImportError:
+            raise DocumentExtractionError("解析 Word 文档需要 python-docx，请先安装: pip install python-docx") from None
 
-            # 读取表格
-            for table in doc.tables:
-                for row in table.rows:
-                    row_text = [cell.text for cell in row.cells if cell.text.strip()]
-                    if row_text:
-                        text_parts.append(" | ".join(row_text))
+        try:
+            document = docx.Document(filepath)
+        except Exception as exc:
+            raise DocumentExtractionError("Word 文档无法读取 (%s: %s)" % (type(exc).__name__, str(exc)[:200])) from exc
 
-            if text_parts:
-                return self._clean_text("\n".join(text_parts))
-        except Exception:
-            pass
-
-        return "[Word 文档 - 请先转换为纯文本格式后再上传]"
+        text_parts = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                row_text = [cell.text for cell in row.cells if cell.text.strip()]
+                if row_text:
+                    text_parts.append(" | ".join(row_text))
+        if not text_parts:
+            raise DocumentExtractionError("Word 文档里没有文字内容")
+        return "\n".join(text_parts)
 
     def _extract_text_html(self, filepath: str) -> str:
-        """处理 HTML —— 先尝试 BeautifulSoup，否则用正则"""
+        """处理 HTML —— 优先 BeautifulSoup, 没装就用正则去标签"""
         try:
-            from bs4 import BeautifulSoup
-            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            from bs4 import BeautifulSoup  # type: ignore
+
+            with open(filepath, encoding="utf-8", errors="ignore") as f:
                 soup = BeautifulSoup(f.read(), "html.parser")
-            for script in soup(["script", "style"]):
-                script.decompose()
-            text = soup.get_text(separator="\n")
-            return self._clean_text(text)
-        except Exception:
-            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            for tag in soup(["script", "style"]):
+                tag.decompose()
+            return soup.get_text(separator="\n")
+        except ImportError:
+            with open(filepath, encoding="utf-8", errors="ignore") as f:
                 content = f.read()
-            text = re.sub(r"<[^>]+>", " ", content)
-            return self._clean_text(text)
+            return re.sub(r"<[^>]+>", " ", content)
 
     def _extract_text_json(self, filepath: str) -> str:
         """处理 JSON —— 格式化后作为文本"""
-        import json
         try:
-            with open(filepath, "r", encoding="utf-8") as f:
+            with open(filepath, encoding="utf-8") as f:
                 data = json.load(f)
-            return self._clean_text(json.dumps(data, ensure_ascii=False, indent=2))
+            return json.dumps(data, ensure_ascii=False, indent=2)
         except Exception:
             return self._extract_text_plain(filepath)
 
     def _extract_text_csv(self, filepath: str) -> str:
-        """处理 CSV —— 格式化后作为文本"""
-        import csv
+        """处理 CSV —— 每行用竖线拼接"""
         try:
-            rows = []
-            with open(filepath, "r", encoding="utf-8", newline="") as f:
-                reader = csv.reader(f)
-                for row in reader:
-                    if any(cell.strip() for cell in row):
-                        rows.append(" | ".join(row))
-            return self._clean_text("\n".join(rows))
+            with open(filepath, encoding="utf-8-sig", newline="") as f:
+                rows = [" | ".join(row) for row in csv.reader(f) if any(cell.strip() for cell in row)]
+            return "\n".join(rows)
         except Exception:
             return self._extract_text_plain(filepath)
 
@@ -224,6 +248,19 @@ class DocumentProcessor:
         text = re.sub(r" {2,}", " ", text)
 
         return text.strip()
+
+    @staticmethod
+    def _assert_readable(text: str, filepath: str) -> str:
+        """提取结果里可读字符太少, 说明拿到的是乱码而不是正文 —— 报错, 不往下走"""
+        if not text:
+            return ""
+        readable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
+        if readable / len(text) < _MIN_READABLE_RATIO:
+            raise DocumentExtractionError(
+                "文件内容不是可读文本 (可读字符只占 %.0f%%)，可能是二进制文件或不支持的编码"
+                % (100 * readable / len(text))
+            )
+        return text
 
     # ============================================================
     # 智能分块
@@ -285,10 +322,10 @@ class DocumentProcessor:
                 # 处理重叠
                 overlap_parts: List[str] = []
                 overlap_length = 0
-                for p in reversed(current_chunk_parts):
-                    if overlap_length + len(p) + 1 <= overlap:
-                        overlap_parts.insert(0, p)
-                        overlap_length += len(p) + 1
+                for part in reversed(current_chunk_parts):
+                    if overlap_length + len(part) + 1 <= overlap:
+                        overlap_parts.insert(0, part)
+                        overlap_length += len(part) + 1
                     else:
                         break
 
@@ -300,9 +337,7 @@ class DocumentProcessor:
                     current_length += seg_len + 1
                 else:
                     # 超长句子直接切块
-                    sub_parts = self._split_long_text(seg, size, overlap)
-                    for sp in sub_parts:
-                        chunks.append(sp)
+                    chunks.extend(self._split_long_text(seg, size, overlap))
                     current_chunk_parts = []
                     current_length = 0
 
@@ -312,49 +347,32 @@ class DocumentProcessor:
             if chunk_text:
                 chunks.append(chunk_text)
 
-        result = []
-        for idx, content in enumerate(chunks):
-            result.append({
-                "index": idx,
-                "content": content,
-                "char_count": len(content),
-            })
-
-        return result
+        return [{"index": idx, "content": content, "char_count": len(content)} for idx, content in enumerate(chunks)]
 
     def _split_paragraphs(self, text: str) -> List[str]:
         """按段落分割"""
         raw_paragraphs = re.split(r"\n\s*\n", text)
-        paragraphs = []
-        for p in raw_paragraphs:
-            p = p.strip()
-            if p:
-                paragraphs.append(p)
-        return paragraphs
+        return [p.strip() for p in raw_paragraphs if p.strip()]
 
     def _split_sentences(self, text: str) -> List[str]:
         """按句子分割（中英文混合）"""
         # 按中英文句号/问号/感叹号/分号切分
         parts = re.split(r"(?<=[。！？.!?;；])\s*", text)
-        sentences = []
-        for p in parts:
-            p = p.strip()
-            if p:
-                sentences.append(p)
-        return sentences
+        return [p.strip() for p in parts if p.strip()]
 
     def _split_long_text(self, text: str, size: int, overlap: int) -> List[str]:
         """暴力切分超长文本（备用）"""
         chunks = []
         start = 0
         n = len(text)
+        step = max(1, size - overlap)
         while start < n:
             end = min(start + size, n)
             chunk = text[start:end].strip()
             if chunk:
                 chunks.append(chunk)
-            start += size - overlap
+            start += step
         return chunks
 
 
-__all__ = ["DocumentProcessor", "SUPPORTED_EXTENSIONS"]
+__all__ = ["DocumentProcessor", "DocumentExtractionError", "SUPPORTED_EXTENSIONS"]

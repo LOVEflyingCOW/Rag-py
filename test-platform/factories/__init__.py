@@ -23,6 +23,7 @@ def import_all_factories(factories_module: str, registry: Any = None) -> dict[st
     不用 registry 时，返回 dict 给手动调用场景。
     """
     import importlib
+
     mod = importlib.import_module(factories_module)
     result: dict[str, Any] = {}
     for attr_name in dir(mod):

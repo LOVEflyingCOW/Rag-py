@@ -1,0 +1,67 @@
+<section class="chapter">
+  <h2>第 4 章 评估: 没有度量, 就没有「质量」</h2>
+  <p>「换了模型, 效果好多了」—— 好多少? 换个说法的查询能不能答上? 没有答案的问题会不会硬答? 这些问题只能靠数字回答。
+  这一章讲评估集、指标、以及怎么把它们变成回归门禁。</p>
+
+  <h3>4.1 评估集: 小而准</h3>
+  {{code:backend/evaluation/retrieval_eval.yaml|range=24-52|title=评估集: 24 篇独立主题的文档}}
+  <p>设计原则:</p>
+  <ul>
+    <li>每篇文档一个独立主题, <b>每条查询只对应一篇期望文档</b>, 其它文档都不该回答它 —— 否则 recall 没法算。</li>
+    <li>三类查询: <code>keyword</code> (和文档有明显共同的词)、<code>paraphrase</code> (换种说法, 尽量不借用文档里的词 —— 只有认识语义的 embedding 才能命中)、
+      <code>none</code> (知识库里没有答案, 正确行为是一个结果都不返回)。</li>
+    <li>中文和英文各一半左右, 按语言和类型分组统计, 才能看出「中文靠什么被检索到」。</li>
+    <li>查询和期望文档用同一种语言 (跨语言检索是另一个能力, 小模型不擅长)。</li>
+  </ul>
+
+  <h3>4.2 指标: 每一个回答一个具体问题</h3>
+  {{code:backend/app/services/evaluation_service.py|start=def rank_metrics(|end=    return result|title=一条查询的排序指标}}
+  <table>
+    <tr><th>指标</th><th>回答的问题</th><th>怎么算</th></tr>
+    <tr><td>recall@k</td><td>期望的文档有没有出现在前 k 个结果里?</td><td>出现了 1, 没出现 0, 对所有有答案的查询取平均</td></tr>
+    <tr><td>MRR</td><td>它平均排在第几?</td><td>名次的倒数的平均 (第 1 名 1.0, 第 2 名 0.5, 没出现 0)</td></tr>
+    <tr><td>nDCG@5</td><td>排序整体好不好 (前面的位置更重要)?</td><td>第 i 位贡献 1/log2(i+1); 排在第 5 位之后和没出现一样是 0</td></tr>
+    <tr><td>拒答率</td><td>没有答案的查询, 有多少被正确地拒绝?</td><td>一个结果都没返回的比例 (返回了就是误报)</td></tr>
+    <tr><td>没答上率</td><td>有答案的查询, 有多少被错误地拒绝?</td><td>一个结果都没返回的比例</td></tr>
+  </table>
+  <p>还有一个<em>标定用</em>的输出: 分数分布 —— 答对时最低分、答错时最高分、无关查询的最高分。相关性下限应该落在「答对最低」和「答错 / 无关最高」之间;
+  两者重叠的地方, 就是这个模型分不开的查询 (第 3.5 节)。</p>
+
+  <div class="pit">nDCG@5 最初没有截断在 5: 期望文档排在第 6 位时还给了 1/log2(7) 的分。写指标的单元测试 (第 6 位应该是 0) 时发现。
+  教训: <b>指标本身也要有测试</b>, 否则你是在用一个坏掉的尺子量东西。</div>
+
+  <h3>4.3 跑一次: python -m app.cli eval</h3>
+  {{code:backend/app/cli.py|start=    p_eval = sub.add_parser(|end=p_eval.set_defaults(func=cmd_eval)|title=命令行入口}}
+  <p>它在一个临时知识库里灌入评估集、逐条走<em>真实的</em> <code>RetrievalService.search</code> (不是绕过业务的模拟), 跑完删掉临时数据,
+  打印报告 (含每一条没达到预期的查询: 期望什么、实际返回什么、分数多少), 门禁不过时退出码 1。<code>--provider local_model</code> 可以临时换 embedding 对比,
+  <code>--json</code> 输出每条查询的完整结果。</p>
+
+  <h3>4.4 结果: 前后对比</h3>
+  <table>
+    <tr><th>embedding (下限)</th><th>recall@1</th><th>recall@3</th><th>recall@5</th><th>MRR</th><th>nDCG@5</th><th>换种说法 recall@5</th><th>拒答率</th></tr>
+    <tr><td>字面哈希 (0.35)</td><td>0.469</td><td>0.469</td><td>0.469</td><td>0.469</td><td>0.469</td><td>0.040</td><td>100%</td></tr>
+    <tr><td>bge-small-zh-v1.5 (0.45)</td><td>0.878</td><td>0.959</td><td>0.959</td><td>0.908</td><td>0.921</td><td>0.920</td><td>87.5%</td></tr>
+  </table>
+  <p>怎么读这张表:</p>
+  <ul>
+    <li>哈希的 recall@1 = recall@5: 每条查询最多只返回一个结果 (靠覆盖率那条例外), 排在第几无所谓。</li>
+    <li>哈希在「换种说法」上几乎全军覆没 (0.04) —— 它没有语义, 这正是换模型的理由。</li>
+    <li>bge 的 recall@3 (0.959) 比 recall@1 (0.878) 高很多: 正确文档几乎都在前三, 只是偶尔不是第一。对 RAG 来说通常够用 (前几个片段都会交给模型), 想再提升要靠更大的模型或重排 (第 12 章)。</li>
+    <li>中文 recall@5 0.966, 英文 0.950: 中文没有分词器 (靠双字组合的 BM25) 但并不比英文差 —— 这就是 M7-3「中文召回接近英文」的验收。</li>
+  </ul>
+
+  <h3>4.5 从评估到门禁</h3>
+  {{code:backend/tests/evaluation/test_retrieval_quality.py|start=async def test_retrieval_quality_meets_the_gate(|end=format_report(summary)|title=回归门禁: 指标低于评估集里的 thresholds 就失败}}
+  <p>阈值写在评估集的 <code>thresholds</code> 里 (每个 provider 一套), 比实测值留 3~8 个百分点余量 —— 余量太小会被正常的波动打红, 太大就失去了门禁的作用。
+  默认只跑哈希 (任何机器上几秒钟); 真实模型要显式打开 (<code>RAG_EVAL_PROVIDERS=local_model</code>), 因为它需要模型文件。</p>
+  <div class="why">为什么真实模型的门禁不放进默认测试? CI 是离线的, 不能下载模型; 而且一条 30 秒的用例会让本地每一次 <code>pytest</code> 变慢。
+  折中: 发布前在开发机上跑一次真实模型的门禁, 结果记进 <code>docs/ROADMAP.md</code> 的进展记录。</div>
+
+  <h3>4.6 没做的: 用 LLM 评审回答的忠实度</h3>
+  <p>路线图里还有一项「用 LLM 评审回答忠实度」(让一个更强的模型判断回答是否被片段支持)。它需要一个真实的大模型, 开发机上离线无法验证, 所以没有做;
+  回答的依据改由<b>引用核对</b>保证 (第 5 章): 每一处引用都必须指向一个真实提供的片段。要做的话, 评估服务里加一个 <code>--judge</code>,
+  用 <code>MockLLMProvider</code> 之外的 provider 对每条回答打分, 再把它写进 thresholds —— 骨架已经在那里了。</p>
+
+  <div class="try">给评估集加一条查询 (挑一篇现有文档, 换一种说法问), 跑 <code>python -m app.cli eval</code>: 如果它没命中, 你就找到了模型的一个盲点;
+  如果命中了, 把 <code>thresholds</code> 里对应的数按新的实测值更新一下 (门禁要跟着现实走)。</div>
+</section>

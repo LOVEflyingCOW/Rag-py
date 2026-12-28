@@ -13,17 +13,20 @@
     for c in chunks:
         print("[chunk %d] %d chars: %s" % (c["index"], c["char_count"], c["content"][:50]))
 """
+
 from __future__ import annotations
 
 import re
-from typing import List, Dict, Any, Optional
 
-from .markdown_parser import MarkdownParser, ParsedMarkdown, parse_markdown
+from typing import Any, Dict, List, Optional
+
+from .markdown_parser import MarkdownParser, ParsedMarkdown
 
 
 # ============================================================
 # 分块器
 # ============================================================
+
 
 class SemanticChunker:
     """语义感知分块器
@@ -71,10 +74,7 @@ class SemanticChunker:
         #   1. blocks 数量 ≥ 3（明显有多段结构）
         #   2. 含有特殊结构块（code / table / heading / quote）
         #   3. blocks 数量多于段落行数的 1/8（文档有明显结构化）
-        has_special = any(
-            b.block_type in ("code", "table", "heading", "quote")
-            for b in parsed.blocks
-        )
+        has_special = any(b.block_type in ("code", "table", "heading", "quote") for b in parsed.blocks)
         line_count = max(1, len(text.split("\n")))
         if has_special or parsed.total_blocks >= 3 or parsed.total_blocks > line_count / 8:
             return self.split_parsed(parsed)
@@ -99,7 +99,7 @@ class SemanticChunker:
         current_segments: List[str] = []  # 当前 chunk 的各段文本
         current_chars = 0
         chunk_index = 0
-        pending_heading: Optional[str] = None  # 上一个标题，作为下一个 chunk 的前缀
+        pending_heading: Optional[str] = None  # noqa: F841  # 上一个标题，作为下一个 chunk 的前缀（预留，当前未被读取）
 
         def _flush_current():
             """把 current_segments 作为一个新 chunk 加入 chunks"""
@@ -129,7 +129,10 @@ class SemanticChunker:
                 _flush_current()
             # 再按句子追加 block_text
             self._append_with_boundary(
-                block_text, current_segments, chunks, chunk_index,
+                block_text,
+                current_segments,
+                chunks,
+                chunk_index,
             )
             if len(chunks) and len(current_segments) == 0:
                 chunk_index = len(chunks)
@@ -142,24 +145,24 @@ class SemanticChunker:
                 if current_segments:
                     _flush_current()
                 title = ("#" * block.level) + " " + block.content
-                pending_heading = title
                 current_segments.append(title)
                 current_chars += len(title)
                 continue
 
             # --- 代码块: 整体保留（不切分） ---
             if block.block_type == "code" and self.respect_code_blocks:
-                code_text = "```%s\n%s\n```" % (
-                    block.meta.get("language", ""), block.content
-                )
+                code_text = "```%s\n%s\n```" % (block.meta.get("language", ""), block.content)
                 if current_chars + len(code_text) > self.max_chars * 1.2:
                     if current_segments:
                         _flush_current()
                     # 代码块单独作为一个 chunk
-                    chunks.append(self._make_chunk(
-                        chunk_index, [code_text],
-                        extra_meta={"is_code": True, "language": block.meta.get("language")}
-                    ))
+                    chunks.append(
+                        self._make_chunk(
+                            chunk_index,
+                            [code_text],
+                            extra_meta={"is_code": True, "language": block.meta.get("language")},
+                        )
+                    )
                     chunk_index += 1
                 else:
                     current_segments.append(code_text)
@@ -181,9 +184,8 @@ class SemanticChunker:
 
             # --- 其他: 直接追加 ---
             if block.content:
-                if current_chars + len(block.content) > self.max_chars:
-                    if current_segments:
-                        _flush_current()
+                if current_chars + len(block.content) > self.max_chars and current_segments:
+                    _flush_current()
                 current_segments.append(block.content)
                 current_chars += len(block.content)
 
@@ -366,9 +368,9 @@ class SemanticChunker:
 
         for i in range(1, len(chunks)):
             prev = chunks[i - 1]["content"]
-            overlap_text = prev[-self.overlap:] if len(prev) > self.overlap else prev
+            overlap_text = prev[-self.overlap :] if len(prev) > self.overlap else prev
             if overlap_text:
-                chunks[i]["content"] = (overlap_text + "\n" + chunks[i]["content"])
+                chunks[i]["content"] = overlap_text + "\n" + chunks[i]["content"]
                 chunks[i]["char_count"] = len(chunks[i]["content"])
 
         return chunks
@@ -377,6 +379,7 @@ class SemanticChunker:
 # ============================================================
 # 便捷函数
 # ============================================================
+
 
 def chunk_text(
     text: str,
@@ -389,9 +392,7 @@ def chunk_text(
     Returns:
         [{"index": 0, "content": "...", "char_count": N}, ...]
     """
-    chunker = SemanticChunker(
-        max_chars=max_chars, min_chars=min_chars, overlap=overlap
-    )
+    chunker = SemanticChunker(max_chars=max_chars, min_chars=min_chars, overlap=overlap)
     return chunker.split_text(text)
 
 

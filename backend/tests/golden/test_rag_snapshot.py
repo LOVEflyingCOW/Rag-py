@@ -1,508 +1,611 @@
-"""P1-O-1.5 · Golden Set RAG 链路 Snapshot 回归测试
+"""Golden Set · RAG 链路 Snapshot 回归（M4 重写: snapshot 来自数据库里的 chunks，没有 VectorStoreManager）
 
-## 作用
-  把「query → 检索 → LLM 生成」整条 RAG 链路的输出固定成 snapshot，
-  后续任何代码改动（embedding 算法 / 检索逻辑 / LLM prompt / 幻觉抑制规则）
-  如果破坏了输出稳定性，snapshot 不匹配 → FAIL。
+## 测什么
+    query → RetrievalService.search（向量 + BM25，RRF 融合）→ RAGPipeline.answer（上下文组装 + Mock LLM）
+    整条链路的输出固定成 tests/snapshots/golden_rag_snapshot.json:
+    分块 / embedding / 融合 / 排序 / 上下文模板 / 引用格式任何一环变了，snapshot 不匹配 → FAIL。
+    语料和期望在 golden_dataset.yaml（6 篇文档 + 8 条查询），入库走真实链路，向量写进 chunks.embedding。
 
-  核心: 用 MockEmbeddingProvider(dim=384, seed=42) + MockLLMProvider
-       让整条链路 100% 确定性，不依赖任何外部模型/API/DB。
+## 每次运行都要成立的断言（回归守卫）
+    - 入库: 6 篇文档全部 processed，每篇恰好 1 个 chunk，chunk 正文和语料逐字相同，
+      chunks.embedding 就是当前 embedding 对这段正文的输出，知识库上的文档 / 分块计数和行数一致
+    - 有期望的查询（参数化）: 至少 1 条结果；期望文档都在 top-k 里（数据集给了顺序就按顺序）
+    - 所有查询（参数化）: 结果和回答自洽 —— 有结果就是 Mock LLM 作答，没结果就是幻觉抑制拒答，
+      而且 RAGPipeline 拿到的和直接调 RetrievalService 的一致
+    - 确定性: 同一个库连跑两遍、重新建一个库再跑一遍，结果全精度一致
+    - snapshot 和已提交的基线一致
 
-## 运行方式
-  ```
-  cd backend
+## 怎么跑
+    cd backend
+    python -m pytest tests/golden                              # 日常回归，和已提交的基线比对
+    python -m pytest tests/golden --update-golden-snapshots    # 改动是预期的 → 重新生成基线（跳过比对）
 
-  # 日常回归（默认跑，需要 snapshot 已生成）
-  ..\venv\Scripts\python.exe -m pytest tests/golden/test_rag_snapshot.py -v
+## 确定性从哪来
+    - 向量: 应用自己的 hash provider（字符 3-gram 哈希，不联网）；入库和检索用同一个 get_embedding_service()
+    - LLM: MockLLMProvider（规则生成，不联网）
+    - 分块参数（策略 / chunk_size / chunk_overlap）、上下文长度、重排开关来自 golden_dataset.yaml 的 config，
+      显式传进去或用 monkeypatch 钉死，不读 .env —— 换台机器、换套环境变量结果一样
+    - snapshot 里只有文件名、查询文本和 round 过的分数: 没有时间戳，没有自增 id
 
-  # 首次运行 / 更新 snapshot 基线
-  ..\venv\Scripts\python.exe -m pytest tests/golden/test_rag_snapshot.py -v --update-golden-snapshots
-  ```
+## fixture 作用域与隔离: 每个用例自己建库（function 级），不用 module 级
+    test-platform 的 _isolate_rows（autouse，function 级）在每个用例结束后清空全部业务表，
+    所以 module 级的「只建一次库」fixture 活不到第二个用例。两条路:
+      a) 每个 function 级 fixture 各自建库 —— 语料只有 6 篇短文，建一次库约 200ms；
+      b) 在 golden 目录自己的 conftest.py 里把 _isolate_rows 覆盖成空操作，再自己负责清理。
+    选 a): 不动平台的隔离机制，用例之间天然独立（pytest-randomly 任意顺序都能跑），
+    也没有 async fixture 跨事件循环的问题；代价是重复建库，
+    整个目录跑完 11~13 秒，换来最简单、最不容易出错的结构。
 
-## 通用化说明（新项目接入）
-  1. 复制 tests/golden/ 整个目录到新项目
-  2. 改 golden_dataset.py 的 GOLDEN_DOCUMENTS / GOLDEN_QUERIES 为你项目的语料
-  3. 改本文件的 `_build_pipeline` 函数：
-     - 用你项目的 RAGPipeline / RetrievalService
-     - 用你项目的 Mock Embedding / Mock LLM
-  4. snapshot_utils.py 完全通用，不用改
+## 相关性规则: 用应用的真实默认值，不钉死
+    检索时传 min_score=None，走 settings.RAG_MIN_SCORE；关键词覆盖率下限走 settings.RAG_KEYWORD_MIN_COVERAGE。
+    这两个值故意不固定也不 monkeypatch —— snapshot 守的是用户实际拿到的结果，阈值或相关性规则一变，
+    snapshot 就不匹配。实际生效的值记在 snapshot 的 meta.retrieval 里，换了环境变量 / .env 一眼能看出来。
+    （重写时 backend/.env 的 RAG_MIN_SCORE=0.35 和代码默认值一样；RAG_KEYWORD_MIN_COVERAGE 默认 0.5。）
 
-## Marker
-  - @pytest.mark.golden: 已注册，默认参与运行（非 slow/demo/load）
-  - 想跳过时用 `pytest -m "not golden"`
+    在这个规则下的实测（M4 重写时）: hash 向量的余弦最高只有 0.196，达不到 0.35，
+    片段全靠词面覆盖率（lexical_coverage >= 0.5）留下来。6 条查询的期望文档覆盖率在 0.50~0.90，满足;
+    其中「什么是RAG系统」正好是 0.50，卡在下限上 —— 覆盖率下限或 lexical_coverage 稍微收紧它就会掉出去
+    （到时 test_g3 和 snapshot 都会报出来）。
+    「如何优化FastAPI的响应速度」是语义改写（文档说的是性能优化，没有「响应速度」），覆盖率 0.30，
+    期望文档被过滤掉 —— 数据集里标了 requires_real_embedding，报告成 xfail(strict=True)。
+    没有期望的模糊查询（知识库里本来就没有相关内容）检索不到、被拒答是正确行为，只要求结果自洽。
 """
+
 from __future__ import annotations
 
-import os
+import copy
+
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 
-# ============================================================
-#  Allure 可选依赖（没装时降级 no-op）
-# ============================================================
-try:
-    import allure  # type: ignore
-    _HAS_ALLURE = True
-except ImportError:  # pragma: no cover
-    _HAS_ALLURE = False
+from sqlalchemy import func, select
 
-# ============================================================
-#  路径常量
-# ============================================================
-_BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent  # .../backend
-_SNAPSHOTS_DIR = _BACKEND_ROOT / "tests" / "snapshots"
-_SNAPSHOT_FILE = _SNAPSHOTS_DIR / "golden_rag_snapshot.json"
-
-# 导入 Golden Set 数据 + Snapshot 工具
-from tests.golden.golden_dataset import (  # noqa: E402
+from app.core.config import settings
+from app.models.entities.document import Document
+from app.models.entities.knowledge_base import KnowledgeBase
+from app.processors.embedding.embedding_service import get_embedding_service
+from app.services import ingestion
+from app.services.chat_service import REJECT_TEXT
+from app.services.retrieval_service import RetrievedHit
+from app.services.vector_index import VectorIndex
+from tests.golden import snapshot_utils
+from tests.golden.golden_dataset import (
+    GOLDEN_CONFIG,
+    GOLDEN_DOCUMENT_BY_FILENAME,
     GOLDEN_DOCUMENTS,
     GOLDEN_QUERIES,
-    MOCK_EMBEDDING_DIM,
-    MOCK_EMBEDDING_SEED,
-    RAG_MIN_SCORE,
-    RAG_TOP_K,
-    SNAPSHOT_FILE_NAME,
+    expected_filenames,
+    load_golden_dataset,
 )
-from tests.golden.snapshot_utils import (  # noqa: E402
-    compare,
-    compute_hash,
-    load_snapshot,
-    normalize_result,
-    save_snapshot,
+from tests.golden.golden_runner import (
+    CaseMeasurement,
+    GoldenKb,
+    build_golden_kb,
+    fetch_chunks,
+    hit_record,
+    measure_all,
+    measure_case,
+    snapshot_queries,
 )
 
-# 注册 marker（pytest.ini 已注册 golden，这里只是兜底）
+
 pytestmark = pytest.mark.golden
 
-
-# ============================================================
-#  Fixture 1: golden_kb (module scope)
-#   建 VectorStoreManager + add 6 篇文档的向量
-# ============================================================
-@pytest.fixture(scope="module")
-def golden_kb(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Any]:
-    """module scope: 建一个独立的 VectorStoreManager（tmp 目录），插入 6 篇文档的向量。
-
-    返回:
-      {
-        "kb_id": 9999,                  # 固定 ID（避免和其他 test 冲突）
-        "manager": VectorStoreManager,  # 向量管理器
-        "dim": 384,                     # 维度
-        "document_count": 6,            # 文档数
-      }
-    """
-    # 1) 延迟 import（避免 conftest 阶段出问题）
-    from app.processors.embedding.embedding_service import (
-        EmbeddingService,
-        MockEmbeddingProvider,
-    )
-    from app.processors.retrieval.vector_store import VectorStoreManager
-
-    # 2) 创建 tmp 目录（tmp_path_factory 保证整个 module 跑完才清理）
-    tmp_dir = tmp_path_factory.mktemp("golden_kb_vecstore")
-    manager = VectorStoreManager(
-        base_dir=str(tmp_dir),
-        default_dim=MOCK_EMBEDDING_DIM,
-        prefer_faiss=True,  # 有 faiss 用 faiss，没有自动降级 PurePython
-    )
-
-    # 3) MockEmbeddingProvider（确定性，不缓存以便 snapshot 完全可重现）
-    embedding = EmbeddingService(
-        provider=MockEmbeddingProvider(dim=MOCK_EMBEDDING_DIM, seed=MOCK_EMBEDDING_SEED),
-        use_cache=False,
-    )
-
-    # 4) 拿一个 store（固定 kb_id=9999，避免和其他 test 用到的真实 kb 冲突）
-    KB_ID = 9999
-    store = manager.get_store(KB_ID, dim=embedding.dim)
-
-    # 5) 把 6 篇文档的向量 add 进去
-    # 每篇 doc = 1 个 chunk（content = 全文，filename 标在 metadata 里）
-    texts = [doc["content"] for doc in GOLDEN_DOCUMENTS]
-    vectors = embedding.encode(texts)
-
-    metadatas = [
-        {
-            "chunk_id": i + 1,
-            "document_id": i + 1,
-            "document_filename": doc["filename"],
-            "content": doc["content"],
-        }
-        for i, doc in enumerate(GOLDEN_DOCUMENTS)
-    ]
-    indices = store.add(vectors, metadatas)
-
-    assert len(indices) == len(GOLDEN_DOCUMENTS), (
-        "向量 add 数量错误: expected %d, got %d" % (len(GOLDEN_DOCUMENTS), len(indices))
-    )
-    assert store.total() == len(GOLDEN_DOCUMENTS), "store 总数错误"
-
-    yield {
-        "kb_id": KB_ID,
-        "manager": manager,
-        "embedding": embedding,
-        "dim": MOCK_EMBEDDING_DIM,
-        "document_count": len(GOLDEN_DOCUMENTS),
-    }
-
-
-# ============================================================
-#  Fixture 2: golden_pipeline (module scope)
-#   构造一个完整的 RAGPipeline，强制注入 MockEmbedding + MockLLM
-# ============================================================
-@pytest.fixture(scope="module")
-def golden_pipeline(golden_kb: Dict[str, Any]):
-    """module scope: 构造 RAGPipeline，强制用 MockEmbedding + MockLLM。
-
-    关键点：
-      - RAGPipeline.__init__ 默认会调用 get_llm_service() 拿全局单例 LLM
-      - 这里在构造完后 **直接覆盖 pipeline.llm**，绕过单例，确保 100% Mock
-      - TD-1 修复后：LLMService.provider_name 已统一为 @property（属性访问），
-        所以可以直接 pipeline.llm = MockLLMProvider()，无需 _MockLLMServiceWrapper。
-    """
-    from app.processors.llm.llm_service import MockLLMProvider
-    from app.services.chat_service import RAGPipeline
-
-    pipeline = RAGPipeline(
-        embedding=golden_kb["embedding"],
-        vector_manager=golden_kb["manager"],
-    )
-    # 强制覆盖 LLM（绕过 get_llm_service 全局单例）
-    # TD-1 修复前：需要 _MockLLMServiceWrapper(MockLLMProvider()) 适配属性→方法
-    # TD-1 修复后：LLMService.provider_name 改成 @property，三者统一为属性访问
-    pipeline.llm = MockLLMProvider()
-
-    yield pipeline
-
-
-# ============================================================
-#  辅助：跑一条 query，返回稳定结构 dict（供 snapshot 序列化）
-# ============================================================
-GOLDEN_KB_ID = 9999  # 固定 kb_id，避免和其他 test 用到的真实 kb 冲突
-
-
-async def _run_one_query(pipeline, query: str) -> Dict[str, Any]:
-    """跑一条 query，把 RAGPipelineResult 转成稳定 dict。
-
-    保留字段：
-      - query（原始查询）
-      - answer（LLM 回答）
-      - provider / model（来源标识）
-      - success / error（状态）
-      - retrieved_chunks（top-k 检索结果，含 filename/score/content 前缀）
-    剔除字段：
-      - latency_ms / system_prompt（不稳定 / 调试用）
-    """
-    result = await pipeline.answer(
-        knowledge_base_id=GOLDEN_KB_ID,
-        query_text=query,
-        top_k=RAG_TOP_K,
-        min_score=RAG_MIN_SCORE,
-    )
-    # 转成稳定结构
-    return {
-        "query": result.query,
-        "answer": result.llm_answer,
-        "model": result.model,
-        "provider": result.provider,
-        "success": result.success,
-        "error": result.error,
-        "retrieved_chunks": [
-            {
-                "filename": c.document_filename,
-                "score": c.score,
-                "content_preview": (c.content or "")[:120],
-            }
-            for c in result.retrieved_chunks
-        ],
-    }
-
-
-# ============================================================
-#  收集所有 query 的结果（供 snapshot 比对 + 多个 test 复用）
-# ============================================================
-@pytest.fixture(scope="module")
-def golden_results(golden_pipeline) -> List[Dict[str, Any]]:
-    """module scope: 跑完所有 GOLDEN_QUERIES，返回结果列表。
-
-    一次跑完，所有 test 共享，避免重复跑（节省时间 + 保证一致性）。
-
-    为什么用 asyncio.run 而不是 pytest-asyncio:
-      - pytest-asyncio 默认 mode=auto 会给每个 @pytest.mark.asyncio test 创建 loop
-      - 但 module-scope fixture 不是 async function，不能直接 await
-      - asyncio.run 每次创建独立 loop 跑完即关，最安全（不会和 test 用的 loop 冲突）
-    """
-    import asyncio
-
-    results: List[Dict[str, Any]] = []
-    for q in GOLDEN_QUERIES:
-        # asyncio.run 每次创建并关闭一个新事件循环，最稳定
-        result = asyncio.run(_run_one_query(golden_pipeline, q["query"]))
-        result["description"] = q["description"]
-        result["expected_top_filename"] = q.get("expected_top_filename")
-        results.append(result)
-
-    yield results
-
-
-# ============================================================
-#  Test 1: smoke —— snapshot 工具自身可用
-# ============================================================
-def test_g1_snapshot_utils_work():
-    """验证 snapshot_utils 模块的核心函数可用（不依赖 RAG）。"""
-    sample = [
-        {"query": "q1", "answer": "a1", "retrieved_chunks": [{"filename": "f1", "score": 0.123456789}]},
-        {"query": "q2", "answer": "a2", "retrieved_chunks": []},
-    ]
-    # normalize 应该 round 浮点
-    norm = normalize_result(sample[0])
-    assert norm["retrieved_chunks"][0]["score"] == 0.123457, "浮点 round 失败: %s" % norm["retrieved_chunks"][0]["score"]
-
-    # compute_hash 稳定（同样的输入两次 hash 必须相同）
-    h1 = compute_hash(sample)
-    h2 = compute_hash(sample)
-    assert h1 == h2, "hash 不稳定: %s vs %s" % (h1, h2)
-
-    # compare: 一致返回 True
-    ok, msg = compare(sample, sample)
-    assert ok, "compare 自比对应返回 True, 但: %s" % msg
-
-    # compare: 改一个字段必须返回 False + 有 diff 消息
-    sample2 = [{"query": "q1", "answer": "CHANGED", "retrieved_chunks": []}]
-    ok2, msg2 = compare(sample, sample2)
-    assert not ok2, "compare 改字段后应返回 False"
-    assert "CHANGED" in msg2 or "q1" in msg2, "diff 消息应包含差异信息"
-
-
-# ============================================================
-#  Test 2: golden_kb fixture 至少建好 6 篇文档向量
-# ============================================================
-def test_g2_golden_kb_built(golden_kb: Dict[str, Any]):
-    """验证 golden_kb fixture 成功建好 6 篇文档的向量索引。"""
-    assert golden_kb["document_count"] == len(GOLDEN_DOCUMENTS), (
-        "文档数不对: expected %d, got %s" % (len(GOLDEN_DOCUMENTS), golden_kb["document_count"])
-    )
-    store = golden_kb["manager"].get_store(golden_kb["kb_id"], dim=golden_kb["dim"])
-    assert store.total() == len(GOLDEN_DOCUMENTS), (
-        "向量总数不对: expected %d, got %d" % (len(GOLDEN_DOCUMENTS), store.total())
-    )
-
-
-# ============================================================
-#  Test 3: top-k 检索包含 expected（6 条直接命中查询）
-# ============================================================
-@pytest.mark.parametrize(
-    "query_case",
-    [q for q in GOLDEN_QUERIES if q.get("expected_top_filename")],
-    ids=[q["description"] for q in GOLDEN_QUERIES if q.get("expected_top_filename")],
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+_SNAPSHOT_FILE = _BACKEND_ROOT / "tests" / "snapshots" / GOLDEN_CONFIG["snapshot_file_name"]
+_SNAPSHOT_VERSION = "2.1"
+_XFAIL_REASON = (
+    "golden_dataset.yaml 把这条查询标成 requires_real_embedding: 它是语义改写（查询里的词在期望文档里"
+    "没有原样出现），开发用的 hash 哈希向量又没有语义 —— 在应用默认的相关性规则下"
+    "（余弦 >= RAG_MIN_SCORE 或 词面覆盖率 >= RAG_KEYWORD_MIN_COVERAGE）期望文档被过滤掉。"
+    "需要真实的 embedding 模型才能满足；满足后这条会 XPASS(strict) 报失败，提醒把标记从 YAML 里去掉"
 )
-@pytest.mark.asyncio
-async def test_g3_topk_includes_expected(golden_pipeline, query_case: Dict):
-    """每条直接命中查询：top-k（k=3）检索结果必须包含 expected filename。
 
-    设计理由（为什么是 top-k 包含而不是 top-1 严格相等）:
-      - MockEmbeddingProvider 是 hash+ngram 伪随机，不是真语义模型
-      - 相似度分数差异常在 0.01-0.05 范围（噪声级别），top-1 易抖动
-      - 但 top-3 应该稳定包含正确文档（如果连 top-3 都没有，才是真 bug）
-      - 严格的「top-1 顺序稳定性」由 test_g5 snapshot 比对保证
-        （snapshot 包含完整 chunks 顺序 + 分数，任何变动都会 FAIL）
 
-    所以这里只验证「召回率」（expected 在 top-k 里），
-    不验证「排序准确率」（top-1 必须是 expected）。
+def _relevance_settings() -> Dict[str, float]:
+    """本次运行实际生效的相关性参数（来自 settings，测试不钉死）
+
+    和 RetrievalService._threshold(None) 取的是同一个值; 写进 snapshot 的 meta.retrieval，
+    也用在断言信息里 —— 换了环境变量 / .env，diff 里先看到的是这两个数。
     """
-    result = await golden_pipeline.answer(
-        knowledge_base_id=GOLDEN_KB_ID,
-        query_text=query_case["query"],
-        top_k=RAG_TOP_K,
-        min_score=RAG_MIN_SCORE,
-    )
-    assert result.retrieved_chunks, (
-        "查询 [%s] 检索结果为空（应该至少命中 1 条）" % query_case["query"]
-    )
-    expected = query_case["expected_top_filename"]
-
-    # top-k 的所有 filename
-    topk_filenames = [c.document_filename for c in result.retrieved_chunks]
-    top1 = result.retrieved_chunks[0]
-
-    if _HAS_ALLURE:
-        allure.attach(
-            "查询: %s\n期望 top-k 包含: %s\n实际 top-1: %s (score=%.4f)\n所有命中:\n%s" % (
-                query_case["query"],
-                expected,
-                top1.document_filename,
-                top1.score,
-                "\n".join(
-                    "  [%d] %s (score=%.4f)%s" % (
-                        i + 1, c.document_filename, c.score,
-                        " ← expected" if c.document_filename == expected else ""
-                    )
-                    for i, c in enumerate(result.retrieved_chunks)
-                ),
-            ),
-            name="retrieval_result",
-            attachment_type=allure.attachment_type.TEXT,
-        )
-
-    assert expected in topk_filenames, (
-        "查询 [%s] top-%d 未包含 expected=%s\n"
-        "实际命中: %s\n"
-        "如果 MockEmbedding 算法改了导致 expected 排到 top-k 外，这是真 bug；\n"
-        "如果只是 top-1 顺序变了（expected 还在 top-k 里），不算 bug —— 顺序稳定性由 snapshot 保证。" % (
-            query_case["query"],
-            RAG_TOP_K,
-            expected,
-            [(c.document_filename, round(c.score, 4)) for c in result.retrieved_chunks],
-        )
-    )
-
-
-# ============================================================
-#  Test 4: 确定性元测试 —— 同一 query 跑两次，结果完全一致
-# ============================================================
-@pytest.mark.asyncio
-async def test_g4_deterministic_repeat(golden_pipeline):
-    """同一 query 跑两次，结果必须完全一致（验证 MockEmbedding + MockLLM 的确定性）。
-
-    这是「测试自身稳定性」的元测试：如果它都 FAIL，说明 Mock Provider 不是确定性的，
-    后续的 snapshot 比对就毫无意义。
-    """
-    query = "什么是RAG系统"
-    r1 = await _run_one_query(golden_pipeline, query)
-    r2 = await _run_one_query(golden_pipeline, query)
-
-    # 规范化后比对（剔除 latency_ms 等不稳定字段）
-    n1 = normalize_result(r1)
-    n2 = normalize_result(r2)
-    assert n1 == n2, (
-        "同一 query 跑两次结果不一致！\n"
-        "  run1: answer=%r, chunks=%r\n"
-        "  run2: answer=%r, chunks=%r" % (
-            n1.get("answer"), [(c["filename"], c["score"]) for c in n1.get("retrieved_chunks", [])],
-            n2.get("answer"), [(c["filename"], c["score"]) for c in n2.get("retrieved_chunks", [])],
-        )
-    )
-
-
-# ============================================================
-#  Test 5: snapshot 比对（核心回归断言）
-# ============================================================
-def test_g5_snapshot_matches_baseline(request: pytest.FixtureRequest, golden_results: List[Dict]):
-    """对比当前 RAG 链路输出和 snapshot 基线。
-
-    逻辑:
-      - 如果 --update-golden-snapshots: 生成/覆盖 snapshot，不做断言
-      - 否则: 加载 snapshot，对比 golden_results，不匹配 → FAIL
-      - snapshot 文件不存在 + 没 --update: 自动生成（首次跑），并 skip 提示
-
-    失败时:
-      - 输出 expected/actual hash + 第一个不同的 query + 字段差异
-      - 在 allure 报告里附加 expected/actual 的 JSON
-    """
-    update_mode = request.config.getoption("--update-golden-snapshots")
-    snap_path = str(_SNAPSHOT_FILE)
-
-    # 构造 meta（记录生成时的配置，方便 diff 时定位）
-    meta = {
-        "embedding_provider": "MockEmbeddingProvider",
-        "embedding_dim": MOCK_EMBEDDING_DIM,
-        "embedding_seed": MOCK_EMBEDDING_SEED,
-        "llm_provider": "MockLLMProvider",
-        "rag_top_k": RAG_TOP_K,
-        "rag_min_score": RAG_MIN_SCORE,
-        "document_count": len(GOLDEN_DOCUMENTS),
-        "query_count": len(GOLDEN_QUERIES),
+    return {
+        "min_score": settings.min_score_for(GOLDEN_CONFIG["embedding_provider"]),
+        "min_keyword_coverage": float(settings.RAG_KEYWORD_MIN_COVERAGE),
     }
 
-    # -------- 模式 1: 更新基线 --------
-    if update_mode:
-        snap_hash = save_snapshot(snap_path, golden_results, meta=meta)
-        # 用 pytest.skip 而不是 pass，明确告诉用户「这是基线生成模式」
-        pytest.skip(
-            "[Golden Snapshot] 基线已生成/更新: %s\n"
-            "  hash: %s\n"
-            "  重新跑（不带 --update-golden-snapshots）即可对比基线" % (snap_path, snap_hash)
-        )
-
-    # -------- 模式 2: 对比基线 --------
-    # snapshot 文件不存在 → 自动生成首次基线
-    if not os.path.isfile(snap_path):
-        snap_hash = save_snapshot(snap_path, golden_results, meta=meta)
-        pytest.skip(
-            "[Golden Snapshot] 首次运行，已自动生成基线: %s\n"
-            "  hash: %s\n"
-            "  重新跑即可对比基线" % (snap_path, snap_hash)
-        )
-
-    # 加载基线
-    snapshot_data = load_snapshot(snap_path)
-    expected_results = snapshot_data.get("results", [])
-    expected_hash = snapshot_data.get("meta", {}).get("hash", "")
-
-    # 对比
-    ok, diff_msg = compare(expected_results, golden_results)
-    actual_hash = compute_hash(golden_results)
-
-    if _HAS_ALLURE:
-        allure.attach(
-            "expected hash: %s\nactual hash:   %s\nmatch: %s\n\n%s" % (
-                expected_hash, actual_hash, ok, diff_msg
-            ),
-            name="snapshot_diff",
-            attachment_type=allure.attachment_type.TEXT,
-        )
-        allure.attach(
-            json_dumps_safe(expected_results),
-            name="expected_snapshot",
-            attachment_type=allure.attachment_type.JSON,
-        )
-        allure.attach(
-            json_dumps_safe(golden_results),
-            name="actual_results",
-            attachment_type=allure.attachment_type.JSON,
-        )
-
-    assert ok, (
-        "Golden Set snapshot 不匹配！\n"
-        "  expected hash: %s\n"
-        "  actual   hash: %s\n"
-        "  snapshot file: %s\n"
-        "  diff:\n%s\n"
-        "如果改动是预期的，用 --update-golden-snapshots 更新基线:\n"
-        "  pytest tests/golden/test_rag_snapshot.py -v --update-golden-snapshots" % (
-            expected_hash, actual_hash, snap_path, diff_msg
-        )
-    )
-
 
 # ============================================================
-#  Test 6: 所有 query 都能跑通（不抛异常 + 至少有检索结果）
+#  参数化: 每条查询一个用例
 # ============================================================
-def test_g6_all_queries_have_results(golden_results: List[Dict]):
-    """所有 query 必须跑出结果（即使 LLM 拒绝回答，retrieved_chunks 也要有）。
+def _case_id(index: int, case: Dict[str, Any]) -> str:
+    """用例 id 用 ASCII: pytest 默认把非 ASCII 的 id 显示成 \\uXXXX，失败汇总里认不出是哪条查询"""
+    return "q%d-%s" % (index, "+".join(expected_filenames(case)) or "no-expectation")
 
-    这条 test 检查「链路通畅性」，不检查具体语义。
+
+def _case_param(index: int, case: Dict[str, Any], *, expectation_is_xfail: bool):
+    """一条查询 → 一个参数化条目
+
+    expectation_is_xfail=True: 数据集里标了 requires_real_embedding 的查询带 xfail(strict=True)。
+    只给「期望文档在 top-k」这条断言用 —— 标记的意思是「期望满足不了」, 和「结果自洽」无关:
+    自洽断言 (test_g6) 对标了的查询同样必须通过, 所以那边用不带标记的条目。
+    (曾经两边共用同一份带标记的条目, 自洽断言因为本来就能通过而报 XPASS(strict) —— strict 当场把这个
+    接线错误暴露了出来。)
+
+    strict: 换上真实 embedding 后这条查询若能满足，XPASS 也会报失败，提醒把标记从 YAML 里去掉；
+    没标的查询必须通过，不能靠标记掩盖回归。
     """
-    assert len(golden_results) == len(GOLDEN_QUERIES), (
-        "结果数不对: expected %d, got %d" % (len(GOLDEN_QUERIES), len(golden_results))
+    marks = []
+    if expectation_is_xfail and case.get("requires_real_embedding"):
+        marks.append(pytest.mark.xfail(strict=True, reason=_XFAIL_REASON))
+    return pytest.param(case, id=_case_id(index, case), marks=marks)
+
+
+_INDEXED_CASES = list(enumerate(GOLDEN_QUERIES, start=1))
+# 全部查询, 不带任何标记 (结果自洽断言用)
+ALL_CASES = [_case_param(index, case, expectation_is_xfail=False) for index, case in _INDEXED_CASES]
+# 有期望的查询 (expected_top_filename 不为 null): 召回断言只对它们有意义; 标了的查询是 xfail
+EXPECTED_CASES = [
+    _case_param(index, case, expectation_is_xfail=True) for index, case in _INDEXED_CASES if expected_filenames(case)
+]
+
+
+# ============================================================
+#  Fixture (全部 function 级: 每个用例自己建库，见模块 docstring)
+# ============================================================
+@pytest.fixture(autouse=True)
+def golden_settings(monkeypatch) -> None:
+    """钉死三个不经过参数暴露、但入库 / 组装上下文 / 重排内部会读的全局配置（否则跟着 .env 走）
+
+    相关性规则（RAG_MIN_SCORE / RAG_KEYWORD_MIN_COVERAGE）故意不在这里钉死 —— 见模块 docstring。
+    """
+    # 分块策略 (ingestion.process_document 读)
+    monkeypatch.setattr(settings, "CHUNKING_STRATEGY", GOLDEN_CONFIG["chunking_strategy"])
+    # 上下文长度上限 (RAGPipeline.build_context 读)
+    monkeypatch.setattr(settings, "RAG_MAX_CONTEXT_CHARS", GOLDEN_CONFIG["rag_max_context_chars"])
+    # 重排需要下载模型; 这里关掉, 走的是「向量 + BM25 融合」这条默认路径
+    monkeypatch.setattr(settings, "RAG_RERANK_ENABLED", False)
+
+
+@pytest.fixture
+def golden_embedding():
+    """入库和检索共用的 embedding 服务; 必须就是 config 里写的那个 provider"""
+    embedding = get_embedding_service()
+    assert embedding.provider_name == GOLDEN_CONFIG["embedding_provider"], (
+        "golden snapshot 只在 %r 下有效，但 get_embedding_service() 现在是 %r。"
+        "检查 EMBEDDING_API_URL / EMBEDDING_* 是不是被环境变量或 .env 改过"
+        % (GOLDEN_CONFIG["embedding_provider"], embedding.provider_name)
     )
-    for r in golden_results:
-        assert r["success"] is True, (
-            "query [%s] success=False, error=%s" % (r["query"], r["error"])
+    assert embedding.dim == GOLDEN_CONFIG["embedding_dim"], "golden snapshot 要求 %d 维向量，现在是 %d 维" % (
+        GOLDEN_CONFIG["embedding_dim"],
+        embedding.dim,
+    )
+    return embedding
+
+
+@pytest.fixture
+async def golden_kb(db_session, test_user, golden_embedding) -> GoldenKb:
+    """建一个 golden 知识库 (test_user 所有)，语料走真实入库链路写进数据库"""
+    return await build_golden_kb(db_session, test_user.id)
+
+
+def _render_hits(record: Dict[str, Any]) -> str:
+    """断言信息里列出检索结果 (keyword = 词面覆盖率, 默认规则下片段能不能留下来主要看它)"""
+    if not record["hits"]:
+        return "  (没有检索结果)"
+    return "\n".join(
+        "  %d. %s (final=%.4f, vector=%.4f, keyword=%.2f, bm25=%.4f)"
+        % (
+            hit["rank"],
+            hit["filename"],
+            hit["final_score"],
+            hit["vector_score"],
+            hit["keyword_score"],
+            hit["bm25_score"],
         )
-        assert r["retrieved_chunks"], (
-            "query [%s] 检索结果为空（应该至少命中 1 条）" % r["query"]
-        )
-        # LLM 回答不能为空
-        assert r["answer"], "query [%s] LLM 回答为空" % r["query"]
+        for hit in record["hits"]
+    )
 
 
 # ============================================================
-#  辅助函数
+#  g2 · 入库: 文档 / chunk 数量和内容都对得上
 # ============================================================
-def json_dumps_safe(data: Any) -> str:
-    """JSON 序列化（带 fallback，保证 allure attach 不爆）。"""
-    import json
-    return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+async def test_g2_golden_kb_built_with_expected_counts(db_session, golden_kb, golden_embedding):
+    """语料入库后: 文档数 / chunk 数符合预期，chunk 正文和向量就是当前算法对语料的输出
+
+    行数直接数 documents / chunks —— 检索读的就是这些行; 再核对知识库上的两个计数列
+    （入库时按实际数据重算）和行数一致。
+    """
+    # 期望「每篇恰好 1 个 chunk」的前提: 正文短于 chunk_size 且没有空行 (按空行切段落)
+    for spec in GOLDEN_DOCUMENTS:
+        content = spec["content"]
+        assert "\n\n" not in content and len(content) <= golden_kb.chunk_size, (
+            "golden 文档 %s 有 %d 个字符或有空行，不再满足「短于 chunk_size 的单段文本 → 1 个 chunk」的前提，"
+            "需要同步更新这里的分块期望" % (spec["filename"], len(content))
+        )
+
+    rows = await fetch_chunks(db_session, golden_kb.kb_id)
+    assert len(rows) == len(GOLDEN_DOCUMENTS), "chunk 总数不对: 期望每篇文档 1 个 chunk 共 %d 个，实际 %d 个" % (
+        len(GOLDEN_DOCUMENTS),
+        len(rows),
+    )
+    assert sorted(doc.filename for doc, _chunk in rows) == sorted(GOLDEN_DOCUMENT_BY_FILENAME), (
+        "入库的文档和语料对不上: %s" % sorted(doc.filename for doc, _chunk in rows)
+    )
+
+    for doc, chunk in rows:
+        spec = GOLDEN_DOCUMENT_BY_FILENAME[doc.filename]
+        context = "golden 文档 %s" % doc.filename
+        assert doc.status == ingestion.STATUS_PROCESSED, "%s status=%s error=%s" % (
+            context,
+            doc.status,
+            doc.error_message,
+        )
+        assert doc.error_message is None, "%s error_message=%r" % (context, doc.error_message)
+        assert doc.total_chunks == 1, "%s total_chunks=%s" % (context, doc.total_chunks)
+        assert chunk.chunk_index == 0, "%s chunk_index=%s" % (context, chunk.chunk_index)
+        assert chunk.content == spec["content"], "%s 的 chunk 正文和语料不逐字相同"
+        # PostgreSQL 的 pgvector 列是 float32: 存回去再读出来, 第 7 位有效数字之后会有舍入差异
+        stored = [float(value) for value in chunk.embedding]
+        expected = [float(value) for value in golden_embedding.encode_single(spec["content"])]
+        assert len(stored) == len(expected) and all(
+            abs(a - b) <= 1e-6 * max(1.0, abs(b)) for a, b in zip(stored, expected)
+        ), "%s 的 chunks.embedding 不是当前 embedding (%s) 对这段正文的输出" % (context, golden_embedding.provider_name)
+
+    # 6 个 chunk 都带向量: 检索前不需要补算 (ensure_indexed 没有东西可补)
+    index_status = await VectorIndex(db_session, golden_embedding).status(golden_kb.kb_id)
+    assert index_status["total_chunks"] == index_status["indexed_chunks"] == len(GOLDEN_DOCUMENTS), index_status
+    assert index_status["missing_chunks"] == 0, index_status
+
+    document_count = (
+        await db_session.execute(select(func.count(Document.id)).where(Document.knowledge_base_id == golden_kb.kb_id))
+    ).scalar()
+    assert document_count == len(GOLDEN_DOCUMENTS), "知识库里的文档数不对: %s" % document_count
+
+    # 知识库上的计数列和行数一致 (入库时逐篇重算; 重算前不 flush 的话分块数会永远慢一个文档)
+    kb_row = await db_session.get(KnowledgeBase, golden_kb.kb_id)
+    await db_session.refresh(kb_row)
+    assert kb_row.total_documents == document_count, "kb.total_documents=%s，但知识库里有 %s 篇文档" % (
+        kb_row.total_documents,
+        document_count,
+    )
+    assert kb_row.total_chunks == len(rows), "kb.total_chunks=%s，但知识库里有 %s 个 chunk" % (
+        kb_row.total_chunks,
+        len(rows),
+    )
+
+
+# ============================================================
+#  g3 · 有期望的查询: 期望文档都在 top-k (参数化; requires_real_embedding → xfail)
+# ============================================================
+@pytest.mark.parametrize("case", EXPECTED_CASES)
+async def test_g3_expected_documents_in_topk(db_session, golden_kb, golden_embedding, mock_llm_provider, case):
+    """有期望的查询: 至少 1 条结果，期望文档都在 top-k 里（数据集给了顺序就按顺序）
+
+    断言「期望文档出现在 top-k」而不是「top-1 必须是它」: hash 向量没有语义，名次靠 BM25 和
+    RRF 融合撑着，名次抖动不一定代表检索坏了；但期望文档掉出 top-k 一定是问题。
+    严格的顺序和分数由 snapshot 比对（test_g5）守住。
+    在应用默认的相关性规则下满足不了的查询，数据集里标 requires_real_embedding → xfail(strict=True)。
+    """
+    measurement = await measure_case(db_session, golden_kb, case, embedding=golden_embedding, llm=mock_llm_provider)
+    label = "[%s] %s" % (case["description"], case["query"])
+
+    # RAGPipeline.answer 不抛异常, 失败落在 success / error 上 —— 先确认链路真的跑通了
+    assert measurement.success, "%s RAGPipeline 执行失败: %s" % (label, measurement.error)
+
+    # 至少 1 条结果: 相关性规则把这条查询的候选全滤掉了 = 期望文档不可能出现在 top-k
+    hits = measurement.hits
+    assert hits, "%s 在应用默认相关性规则下（%s）检索结果为空" % (label, _relevance_settings())
+
+    filenames = measurement.filenames
+    expected = expected_filenames(case)
+    missed = [name for name in expected if name not in filenames]
+    assert not missed, "%s top-%d 里没有期望文档 %s（%s）\n检索结果:\n%s" % (
+        label,
+        GOLDEN_CONFIG["rag_top_k"],
+        missed,
+        _relevance_settings(),
+        _render_hits(measurement.record),
+    )
+
+    # 数据集给了顺序: 期望文档按这个先后出现
+    order = case.get("expected_order") or []
+    positions = [filenames.index(name) for name in order]
+    assert positions == sorted(positions), "%s 期望文档的顺序不对，期望 %s，实际 %s" % (label, order, filenames)
+
+
+# ============================================================
+#  g6 · 所有查询: 结果和回答自洽 (参数化覆盖全部用例)
+# ============================================================
+@pytest.mark.parametrize("case", ALL_CASES)
+async def test_g6_query_outcome_is_coherent(db_session, golden_kb, golden_embedding, mock_llm_provider, case):
+    """每条查询: 检索结果形状正确; RAGPipeline 拿到的和直接调 RetrievalService 一致;
+    有结果 → Mock LLM 作答、没被幻觉抑制拒答; 没结果 → 幻觉抑制 (L1) 拒答，不调用 LLM。
+
+    这里不断言「必须有结果」: 在应用默认的相关性规则下，知识库里确实没有相关内容的查询
+    （比如没有期望的模糊查询）检索不到是正确行为。「有期望的查询必须有结果」由 test_g3 负责。
+    """
+    measurement = await measure_case(db_session, golden_kb, case, embedding=golden_embedding, llm=mock_llm_provider)
+    label = "[%s] %s" % (case["description"], case["query"])
+
+    assert measurement.success, "%s RAGPipeline 执行失败: %s" % (label, measurement.error)
+
+    hits = measurement.hits
+    assert [hit.rank for hit in hits] == list(range(1, len(hits) + 1)), "%s 名次不是 1..n: %s" % (
+        label,
+        [hit.rank for hit in hits],
+    )
+    assert all(hit.search_type == "hybrid" for hit in hits), "%s 走的不是混合检索: %s" % (
+        label,
+        [hit.search_type for hit in hits],
+    )
+    filenames = measurement.filenames
+    assert len(filenames) <= GOLDEN_CONFIG["rag_top_k"], "%s 返回 %d 条，超过 top_k=%d" % (
+        label,
+        len(filenames),
+        GOLDEN_CONFIG["rag_top_k"],
+    )
+    # 每篇文档只有 1 个 chunk, 同一篇文档不该出现两次
+    assert len(set(filenames)) == len(filenames), "%s 同一篇文档出现了多次: %s" % (label, filenames)
+
+    # 两条调用路径一致: RAGPipeline 内部自己检索，拿到的必须和直接调 RetrievalService 相同
+    assert measurement.record["answer"]["filenames"] == filenames, (
+        "%s RAGPipeline 检索到的 (%s) 和 RetrievalService.search (%s) 不一致"
+        % (label, measurement.record["answer"]["filenames"], filenames)
+    )
+
+    if hits:
+        # 有检索结果: 不能被幻觉抑制 (L1) 拒答, 回答必须来自 Mock LLM 且不为空
+        assert not measurement.refused, "%s 有检索结果却被幻觉抑制拒答了" % label
+        assert measurement.model == "mock-llm", "%s 回答不是 MockLLMProvider 生成的: model=%r" % (
+            label,
+            measurement.model,
+        )
+        assert measurement.answer_text, "%s 回答是空的" % label
+    else:
+        # 没有检索结果: 必须走 L1 拒答 (不调用 LLM), 固定话术 + 固定 model 名
+        assert measurement.refused, "%s 没有检索结果，却没有走幻觉抑制拒答 (model=%r)" % (
+            label,
+            measurement.model,
+        )
+        assert measurement.model == "hallucination-filter", "%s 拒答时的 model 应该是 hallucination-filter，实际 %r" % (
+            label,
+            measurement.model,
+        )
+        assert measurement.answer_text == REJECT_TEXT, "%s 拒答话术不对: %r" % (label, measurement.answer_text)
+
+
+# ============================================================
+#  g4 · 确定性: 同一个库连跑两遍 + 重新建库再跑一遍
+# ============================================================
+async def test_g4_deterministic_repeat(db_session, test_user, golden_kb, golden_embedding, mock_llm_provider):
+    """三次测量结果必须全精度一致 —— snapshot 比对才有意义。
+
+    1) 同一个库连跑两遍（第二次命中进程内的向量 / BM25 缓存）
+    2) 重新建一个库再跑一遍: chunk id 完全不同，结果不能因此变化（snapshot 里不放 id 的前提）
+    """
+
+    async def run(kb: GoldenKb) -> Dict[str, tuple]:
+        measurements = await measure_all(db_session, kb, embedding=golden_embedding, llm=mock_llm_provider)
+        return {measurement.case["query"]: measurement.raw_signature() for measurement in measurements}
+
+    def differing(left: Dict[str, tuple], right: Dict[str, tuple]) -> List[str]:
+        return [query for query in sorted(set(left) | set(right)) if left.get(query) != right.get(query)]
+
+    first = await run(golden_kb)
+    second = await run(golden_kb)
+    assert not differing(first, second), "同一个知识库连跑两遍，这些查询的结果不一致: %s" % differing(first, second)
+
+    rebuilt = await build_golden_kb(db_session, test_user.id, name="golden-set-rebuilt")
+    assert rebuilt.kb_id != golden_kb.kb_id
+    third = await run(rebuilt)
+    assert not differing(first, third), "重新建库后（chunk id 不同）这些查询的结果变了，结果不该依赖自增 id: %s" % (
+        differing(first, third)
+    )
+
+
+# ============================================================
+#  g5 · snapshot 和基线比对（核心回归断言）
+# ============================================================
+def _snapshot_payload(kb: GoldenKb, measurements: List[CaseMeasurement]) -> Dict[str, Any]:
+    """snapshot 文件的内容: meta 记录生成条件，queries 是测量结果（key 是查询文本）"""
+    relevance = _relevance_settings()
+    return {
+        "meta": {
+            "version": _SNAPSHOT_VERSION,
+            "note": "Golden Set RAG snapshot（chunks.embedding + RetrievalService + RAGPipeline / Mock LLM）。"
+            "改动是预期的就用 pytest tests/golden --update-golden-snapshots 重新生成。",
+            "embedding_provider": GOLDEN_CONFIG["embedding_provider"],
+            "embedding_dim": GOLDEN_CONFIG["embedding_dim"],
+            "llm_provider": "mock",
+            "retrieval": {
+                "mode": "hybrid (vector + BM25, RRF fusion)",
+                "top_k": GOLDEN_CONFIG["rag_top_k"],
+                # 相关性规则: 余弦 >= min_score 或 词面覆盖率 >= min_keyword_coverage。
+                # 两个值来自应用配置 (settings), 测试不钉死 —— 换了环境变量 / .env, diff 里先变的是它们
+                "min_score": relevance["min_score"],
+                "min_keyword_coverage": relevance["min_keyword_coverage"],
+            },
+            "ingestion": {
+                "chunking_strategy": GOLDEN_CONFIG["chunking_strategy"],
+                "chunk_size": kb.chunk_size,
+                "chunk_overlap": kb.chunk_overlap,
+            },
+            "max_context_chars": GOLDEN_CONFIG["rag_max_context_chars"],
+            "document_count": len(kb.documents),
+            "chunk_count": sum(doc.total_chunks for doc in kb.documents.values()),
+            "query_count": len(measurements),
+        },
+        "queries": snapshot_queries(measurements),
+    }
+
+
+async def test_g5_snapshot_matches_baseline(request, db_session, golden_kb, golden_embedding, mock_llm_provider):
+    """当前链路输出和 tests/snapshots/golden_rag_snapshot.json 比对。
+
+    - 带 --update-golden-snapshots: 重新生成基线并 skip（不比对）
+    - 不带: 和已提交的基线比对，不一致 → FAIL，并给出逐行 diff; 基线文件不存在也算失败
+      （不在普通运行里悄悄生成基线）
+    """
+    measurements = await measure_all(db_session, golden_kb, embedding=golden_embedding, llm=mock_llm_provider)
+    # answer() 不抛异常, 失败落在 success / error 上: 链路没跑通的测量结果不能写进基线
+    failed = [(m.case["query"], m.error) for m in measurements if not m.success]
+    assert not failed, "RAGPipeline 执行失败，测量结果不可信: %r" % (failed,)
+    payload = _snapshot_payload(golden_kb, measurements)
+
+    if request.config.getoption("--update-golden-snapshots"):
+        snapshot_utils.save_snapshot(_SNAPSHOT_FILE, payload)
+        pytest.skip(
+            "[Golden Snapshot] 基线已重新生成: %s\n  hash: %s\n  不带 --update-golden-snapshots 重跑即可比对基线"
+            % (_SNAPSHOT_FILE, snapshot_utils.compute_hash(payload["queries"]))
+        )
+
+    assert _SNAPSHOT_FILE.is_file(), (
+        "找不到 snapshot 基线 %s\n先生成并提交: pytest tests/golden --update-golden-snapshots" % _SNAPSHOT_FILE
+    )
+    baseline = snapshot_utils.load_snapshot(_SNAPSHOT_FILE)
+    if baseline != payload:
+        pytest.fail(
+            "Golden Set snapshot 和基线不一致!\n"
+            "  snapshot hash: %s\n"
+            "  actual   hash: %s\n"
+            "  file: %s\n\n%s\n\n"
+            "如果改动是预期的，重新生成并提交基线:\n"
+            "  pytest tests/golden --update-golden-snapshots"
+            % (
+                _queries_hash(baseline),
+                _queries_hash(payload),
+                _SNAPSHOT_FILE,
+                snapshot_utils.diff_snapshots(baseline, payload),
+            )
+        )
+
+
+def _queries_hash(payload: Dict[str, Any]) -> str:
+    """基线文件结构不对（没有 queries 段）时给 n/a，而不是给一个「null 的 hash」"""
+    if not isinstance(payload.get("queries"), dict):
+        return "n/a (基线文件里没有 queries 段)"
+    return snapshot_utils.compute_hash(payload["queries"])
+
+
+# ============================================================
+#  辅助逻辑的自检 (不连数据库): 这些是 snapshot「稳定」和「可读」的前提
+# ============================================================
+def test_helper_hit_record_rounds_scores_and_drops_ids():
+    """进 snapshot 的命中记录: 分数按固定精度 round，且不含任何自增 id"""
+    hit = RetrievedHit(
+        chunk_id=4711,
+        document_id=99,
+        knowledge_base_id=7,
+        content="正文",
+        document_filename="rag_intro.txt",
+        vector_score=0.19627000001,  # float32 矩阵乘的结果，末位会抖 → 4 位
+        bm25_score=0.987654321,
+        keyword_score=1 / 3,
+        final_score=123 / 124,
+        rank=2,
+    )
+    assert hit_record(hit) == {
+        "rank": 2,
+        "filename": "rag_intro.txt",
+        "vector_score": 0.1963,
+        "bm25_score": 0.987654,
+        "keyword_score": 0.333333,
+        "final_score": 0.991935,
+    }
+
+
+def test_helper_snapshot_file_is_stable_and_diff_is_readable(tmp_path):
+    """snapshot 文件写出可复现; 不一致时的 diff 指得出是哪条查询、哪个字段"""
+    baseline = {
+        "meta": {"retrieval": {"top_k": 3, "min_score": 0.0}},
+        "queries": {
+            "什么是RAG系统": {
+                "hits": [{"rank": 1, "filename": "rag_intro.txt", "final_score": 1.0}],
+                "answer": {"text": "第一行\n第二行"},
+            },
+            "向量检索和相似度计算": {"hits": []},
+        },
+    }
+    # key 顺序不同 → 同样的 hash、同样的文件
+    reordered = {"queries": baseline["queries"], "meta": baseline["meta"]}
+    assert snapshot_utils.compute_hash(reordered) == snapshot_utils.compute_hash(baseline)
+    assert snapshot_utils.stable_json(reordered) == snapshot_utils.stable_json(baseline)
+
+    path = tmp_path / "snap.json"
+    snapshot_utils.save_snapshot(path, baseline)
+    raw = path.read_bytes()
+    assert b"\r" not in raw and raw.endswith(b"\n"), "snapshot 必须是 LF 换行、末尾带换行"
+    assert snapshot_utils.load_snapshot(path) == baseline
+
+    actual = copy.deepcopy(baseline)
+    actual["meta"]["retrieval"]["top_k"] = 5
+    actual["queries"]["什么是RAG系统"]["hits"][0]["filename"] = "vector_db.txt"
+    actual["queries"]["什么是RAG系统"]["answer"]["text"] = "第一行\n变了"
+    del actual["queries"]["向量检索和相似度计算"]
+    actual["queries"]["新增的查询"] = {"hits": []}
+
+    assert snapshot_utils.diff_snapshots(baseline, baseline) == ""
+    diff = snapshot_utils.diff_snapshots(baseline, actual)
+    assert "[~] meta 不一致" in diff
+    assert "meta.retrieval.top_k: snapshot=3 actual=5" in diff
+    assert "[~] queries 结果变化: 什么是RAG系统" in diff
+    assert "queries['什么是RAG系统'].hits[0].filename: snapshot=rag_intro.txt actual=vector_db.txt" in diff
+    # 回答正文里的换行要转义: 一个字段一行，不会被正文里的换行打散
+    assert "queries['什么是RAG系统'].answer.text: snapshot=第一行\\n第二行 actual=第一行\\n变了" in diff
+    assert "[-] 缺少 queries: 向量检索和相似度计算" in diff
+    assert "[+] 多出 queries: 新增的查询" in diff
+    # unified diff 部分: - 是基线里的行, + 是本次运行的行 (去掉缩进比对，不耦合 JSON 的层级)
+    removed = [
+        line[0] + line[1:].strip() for line in diff.splitlines() if line.startswith("-") and '"filename"' in line
+    ]
+    added = [line[0] + line[1:].strip() for line in diff.splitlines() if line.startswith("+") and '"filename"' in line]
+    assert removed == ['-"filename": "rag_intro.txt",'], removed
+    assert added == ['+"filename": "vector_db.txt",'], added
+
+    with pytest.raises(FileNotFoundError):
+        snapshot_utils.load_snapshot(tmp_path / "missing.json")
+
+
+def test_helper_unsatisfiable_case_is_strict_xfail():
+    """requires_real_embedding 的查询只在「期望文档在 top-k」的参数化里带 xfail(strict=True)
+
+    结果自洽的参数化 (ALL_CASES) 里任何查询都不带标记 —— 那边标了的查询也必须通过,
+    否则本来能通过的自洽断言会报 XPASS(strict)。没标的查询在两边都不带标记。
+    """
+    flagged = {"query": "q", "description": "d", "expected_top_filename": "a.txt", "requires_real_embedding": True}
+    plain = {"query": "q", "description": "d", "expected_top_filename": "rag_intro.txt"}
+    marks = _case_param(1, flagged, expectation_is_xfail=True).marks
+    assert [mark.name for mark in marks] == ["xfail"]
+    assert marks[0].kwargs["strict"] is True and marks[0].kwargs["reason"]
+    assert not _case_param(1, flagged, expectation_is_xfail=False).marks
+    assert not _case_param(2, plain, expectation_is_xfail=True).marks
+    assert _case_id(2, plain) == "q2-rag_intro.txt"
+    assert _case_id(3, {"query": "q", "description": "d", "expected_top_filename": None}) == "q3-no-expectation"
+
+    # 按真实数据集核对两份参数化清单的接线 (不只是上面两个手写的用例)
+    assert not any(param.marks for param in ALL_CASES)
+    assert len(ALL_CASES) == len(GOLDEN_QUERIES)
+    expected_ids = [_case_id(index, case) for index, case in _INDEXED_CASES if expected_filenames(case)]
+    assert [param.id for param in EXPECTED_CASES] == expected_ids
+    flagged_ids = [_case_id(index, case) for index, case in _INDEXED_CASES if case.get("requires_real_embedding")]
+    assert [param.id for param in EXPECTED_CASES if param.marks] == flagged_ids
+    # 标记只能用在有期望的查询上 (没有期望的查询没有「期望满足不了」可言)
+    assert set(flagged_ids) <= set(expected_ids)
+
+
+def test_helper_dataset_errors_fail_at_load_time(tmp_path):
+    """数据集写错（期望引用了不存在的文档）在加载时就报错，而不是等到某个 fixture 里莫名失败"""
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(
+        "documents: [{filename: a.txt, content: '甲'}]\n"
+        "queries: [{query: '乙', description: 'd', expected_top_filename: nope.txt}]\n"
+        "config: {}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="不存在的文档"):
+        load_golden_dataset(str(bad))
+
+    with pytest.raises(FileNotFoundError):
+        load_golden_dataset(str(tmp_path / "missing.yaml"))

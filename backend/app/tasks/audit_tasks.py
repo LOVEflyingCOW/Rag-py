@@ -8,12 +8,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Optional
 
-from celery import shared_task
-
 from app.core.celery_app import celery_app
+from app.core.clock import utcnow
 from app.core.logging import logger
 
 
@@ -76,7 +75,10 @@ def write_audit_log(
 
             logger.debug(
                 "AUDIT_LOG_WRITTEN id=%s method=%s path=%s status=%d",
-                audit.id, method, path, status_code,
+                audit.id,
+                method,
+                path,
+                status_code,
             )
             return {"success": True, "audit_id": audit.id}
 
@@ -86,7 +88,7 @@ def write_audit_log(
     except Exception as e:
         logger.error("Failed to write audit log: %s", str(e))
         # 重试 (指数退避)
-        raise self.retry(exc=e, countdown=5 * (2 ** self.request.retries))
+        raise self.retry(exc=e, countdown=5 * (2**self.request.retries)) from e
 
 
 @celery_app.task(
@@ -100,16 +102,15 @@ def cleanup_old_audit_logs(self, days: int = 90) -> dict:
     由 Celery Beat 每天凌晨 3 点自动触发.
     """
     try:
+        from sqlalchemy import delete
+
         from app.models.database import SessionLocal
         from app.models.entities.auth import AuditLog
-        from sqlalchemy import delete, func
 
         db = SessionLocal()
         try:
-            cutoff = datetime.utcnow() - timedelta(days=days)
-            result = db.execute(
-                delete(AuditLog).where(AuditLog.created_at < cutoff)
-            )
+            cutoff = utcnow() - timedelta(days=days)
+            result = db.execute(delete(AuditLog).where(AuditLog.created_at < cutoff))
             db.commit()
             deleted = result.rowcount
 
@@ -121,4 +122,4 @@ def cleanup_old_audit_logs(self, days: int = 90) -> dict:
 
     except Exception as e:
         logger.error("Failed to cleanup audit logs: %s", str(e))
-        raise self.retry(exc=e, countdown=60)
+        raise self.retry(exc=e, countdown=60) from e

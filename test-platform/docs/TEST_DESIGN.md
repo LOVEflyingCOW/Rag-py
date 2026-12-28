@@ -1,114 +1,94 @@
-# 测试设计规范（Test Design Guideline）
+# 测试设计规范 (TEST_DESIGN)
 
-> 适用于本仓库 backend/tests 下 unit / integration / api / load 四层。
-> 先读本文件再新增 / 修改测试，避免破坏金字塔比例和复用规则。
+适用于 `backend/tests/` 下的 unit / integration / api / phases / evaluation / golden / load 七类测试。
+新增或修改测试前先读这一页。公共 fixture 的清单和跑法在 [../README.md](../README.md)。
 
----
+## 1. 放在哪一层
 
-## 1. 金字塔比例（目标）
-
-| 层 | 占比 | 单条耗时 | 定位问题 |
+| 层 | 目录 | 放什么 | 依赖 |
 |---|---|---|---|
-| unit | ~60% | <100ms | 函数级 Bug |
-| integration | ~25% | 100ms~1s | 模块协作 Bug |
-| api (contract) | ~12% | 1s~3s | 路由/鉴权/契约 Bug |
-| load / e2e | ~3% | 10s+ | 性能、死锁、并发 Bug |
+| unit | `tests/unit/` | 纯函数、可以用替身隔离的类: 分块器、哈希 / 令牌、提交钩子、embedding provider 的选择 | 不碰数据库, 不联网 |
+| integration | `tests/integration/` | 真实的 services + 一次性数据库: 检索、入库、任务分发、配置生效 | 临时 SQLite, fakeredis / 进程内降级 |
+| api | `tests/api/` | HTTP 契约: 状态码、响应形状、越权、限流、SSE | `api_client` (真中间件、假 TCP) |
+| phases | `tests/phases/` | 按开发阶段的回归集合 (数据库、鉴权、基础设施、可观测性) | 同上 |
+| evaluation | `tests/evaluation/` | 检索质量: 评估集的指标计算 + 回归门禁 | 字面哈希; 真实模型按需打开 |
+| golden | `tests/golden/` | RAG 链路的快照回归 | 字面哈希 + mock LLM |
+| load | `tests/load/` | 并发 / 压测, 默认不跑 | 真实服务 |
 
-**新增用例前先问自己：这个用例能不能下沉到 unit 层写？能下沉就下沉。**
+**先问能不能下沉到 unit 层。** 能用替身 (注入 `retriever` / `llm`) 准确断言「什么时候不调用 LLM」「给 LLM 的到底是什么」的,
+就不要起 HTTP 客户端; 只有路由、鉴权、中间件的行为才值得走 `api_client`。
 
----
+## 2. 复用 fixture, 不手写环境
 
-## 2. 夹具复用规则（禁止手写重复 DB setup）
+公共 fixture 由 `backend/tests/conftest.py` 按 `project_config.yaml` 注册, 清单见 README 第 3 节。
+**测试文件里不要再写 engine / session / 假 Redis / 自己的 `httpx.AsyncClient`。**
 
-所有公共夹具统一在 [backend/tests/conftest.py](file:///c:/Users/LEgion/Desktop/backend/RAG-PY/backend/tests/conftest.py)，**禁止在单个 test_xxx.py 里再写 engine/session/fake_redis**。
-
-| 你需要什么 | 直接用这个 fixture |
+| 需要 | 用 |
 |---|---|
-| 异步 SQLite 内存库 session | `db_session` |
-| 内存假 Redis（支持 TTL） | `fake_redis` + `mock_redis_module` |
-| 假 LLM（不耗 Token） | `mock_llm_provider` |
-| 普通登录用户（含 .auth_headers） | `test_user` |
-| 管理员用户 | `admin_user` |
-| 已建好的 1 条 KB 行 | `test_kb` |
-| 已建好的 1 条 Document 行 | `test_document` |
-| HTTP 客户端（真中间件 / 假 TCP） | `api_client` |
+| 数据库会话 | `db_session` (异步) / `db_session_sync` |
+| 登录用户 (带 `auth_headers`) | `test_user` (editor) / `viewer_user` / `admin_user` / `roleless_user` |
+| 追加角色 | `await grant_role(db, user, "viewer")` |
+| 知识库 / 文档 | `test_kb` / `test_document`, 或 `knowledge_base_factory.acreate(...)` |
+| HTTP | `api_client` |
+| Redis 真实路径 | `redis_backend` |
+| 限流 | `api_client` + `rate_limit_enabled` |
 
-需要跨外键的复杂组合数据？→ P1 迭代接 `factory-boy`（见 README 路线图 O-1.1）。
+一个用例只申请它真的要用的 fixture。模块专属的 fixture (比如把配置钉成默认值) 写在该模块里, 命名要能看出作用
+(例: `retrieval_settings`)。
 
----
+## 3. 隔离是平台保证的, 但有几条要自己守
 
-## 3. AAA / Given-When-Then 写法
+- 每条用例之后业务表被清空、进程内状态被重置; **不要依赖自增 id 的具体值, 不要依赖别的用例留下的数据。**
+- 测试顺序无关: `--ff` / `--nf` / 随机种子都必须是安全的, 所以**不要在模块级或类级创建数据库里的数据**。
+- 改了全局配置 (`app.core.config.settings`) 用 `monkeypatch.setattr(settings, "EMBEDDING_PROVIDER", "hash")`, 不要直接赋值。
+- 换了 embedding provider 之后调 `reset_embedding_service()` (单例按配置缓存); fixture 收尾时也要调一次。
+- 清进程内索引用 `app.services.vector_index.clear_cache()` 和 `app.services.retrieval_service.clear_keyword_cache()`
+  (模拟「新进程」的用例必须做)。
+- 文档是在线程里入库的: 入库之后要读知识库对象上的计数 / 指纹, 先 `await db_session.refresh(kb)`。
 
-### 3.1 Unit → AAA
-```python
-def test_hash_password_抗碰撞():
-    # Arrange
-    pw1, pw2 = "Test123!", "Test123!!"
-    # Act
-    h1 = hash_password(pw1)
-    h2 = hash_password(pw2)
-    # Assert
-    assert h1 != h2
-    assert verify_password(pw1, h1)
-```
+## 4. 写法
 
-### 3.2 Integration / API → Given-When-Then
-```python
-async def test_refresh_token_旋转后旧token失效(self, api_client, test_user):
-    # Given  已经拿到 dual token
-    login_resp = await api_client.post("/api/v1/auth/login", json={...})
-    old_refresh = login_resp.json()["refresh_token"]
+- unit 用 Arrange-Act-Assert; integration / api 用 Given-When-Then 的顺序, 不必写注释。
+- 测试名说清**场景和预期**: `test_other_users_private_kb_is_403`、`test_bm25_hit_on_a_partial_match_cannot_outrank_the_real_match`。
+- 断言要具体: 接口测试断言**准确的状态码和响应体**, 不要写 `assert r.status_code in (200, 400)` 这种两头都对的。
+- 每个写接口 / 业务函数至少三条: 正向、异常输入或异常依赖 (4xx / 抛错 / 降级)、边界 (0、空、超长、重复)。
+- 回归测试 (修 bug 时加的) 在 docstring 里写清楚**原来错在哪**。
+- 需要真模型才能验证的事 (语义检索质量) 放 `tests/evaluation/`, 默认只跑字面哈希, 用 `RAG_EVAL_PROVIDERS` 打开真实模型;
+  其余测试一律用哈希向量和 `MockLLMProvider`, 不联网。
 
-    # When   用 refresh 换一对新 token
-    new_resp = await api_client.post("/api/v1/auth/refresh", json={"refresh_token": old_refresh})
+## 5. 标记
 
-    # Then   新 token 能访问 me；旧 refresh 再用 → 401
-    me = await api_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {new_resp.json()['access_token']}"})
-    assert me.status_code == 200
-    reuse_old = await api_client.post("/api/v1/auth/refresh", json={"refresh_token": old_refresh})
-    assert reuse_old.status_code == 401
-```
-
----
-
-## 4. 断言的"三条腿原则"
-
-每个业务函数 / 每个写接口，必须至少覆盖：
-1. ✅ 正向 happy path → 2xx / 返回预期数据
-2. ❌ 异常输入 / 异常依赖 → 4xx / raise / fallback
-3. 🧱 边界值（0、空串、超长、并发重复）→ 不能 500
-
----
-
-## 5. 标记（Mark）约定
-
-| mark | 含义 | 默认 CI 是否执行 |
+| mark | 含义 | 默认是否执行 |
 |---|---|---|
-| `@pytest.mark.slow` | 单条 > 5s（例如真 embedding 初始化） | ❌ 排除 |
-| `@pytest.mark.load` | 并发 / 压测（`tests/load/` 下的） | ❌ 排除，手动跑 run_load_tests.bat |
-| （默认无 mark） | 普通 unit/integration/api | ✅ |
+| (无) | 普通用例 | 是 |
+| `slow` | 单条 > 10 秒 | 否 (`-m "not slow"` 跳过) |
+| `load` | 并发 / 压测 | 否 |
+| `fuzz` | schemathesis 契约模糊测试 | 否 (手动 `pytest -m fuzz`) |
+| `demo` | 演示用例 (需要真 LLM / embedding) | 否 |
+| `golden` | RAG 链路快照 | 是 (可用 `-m "not golden"` 跳过) |
 
----
+标记必须在 `backend/pytest.ini` 的 `markers` 里登记 (`--strict-markers`)。
 
-## 6. 避免"假阳性"的陷阱清单
+## 6. 常见的假阳性 / 假阴性
 
-| 陷阱 | 解决 |
+| 陷阱 | 正确做法 |
 |---|---|
-| 用**可选认证**的端点（如 `/healthz`）测 token 吊销 → 永远 200 | 必须用 POST `/knowledge-bases` 这种**强制认证**的端点 |
-| token 黑名单只写 Redis → Redis 挂了会被绕 | 黑名单**先写内存 dict 再异步写 Redis**，详见 `revoke_token` 实现 |
-| 测另一个用户删除 → 断言 403 → 后端合并成 404 防 IDOR | 断言用 `in (403, 404)` 或直接 `== 404` |
-| Celery audit 任务 delay() → 测试环境没 Redis 卡死 114s | conftest 的 api_client fixture 已经 monkeypatch `.delay`，不要自己再定义 api_client |
+| 用可选认证的接口测令牌吊销 → 永远 200 | 用强制认证的接口 (`POST /knowledge-bases`) |
+| 期望 403 还是 404 搞反 | 项目约定: 不存在和无权的**知识库**一律 403 (不区分, 防枚举); **会话**一律 404; 强制认证的接口匿名 401, 没有角色 403 |
+| 单独跑一个文件时覆盖率不够失败 | 加 `--no-cov` |
+| 加了 `-p no:cacheprovider` 后 `--ff --nf` 报「unrecognized arguments」 | 不要禁用 cacheprovider |
+| 默认配置来自开发机的 `.env` (阈值、策略被改过) | 影响结果的配置项在 fixture 里钉成代码默认值 |
+| `api_client` 默认关限流, 测不到 429 | 同时申请 `rate_limit_enabled` |
+| 想测 Redis 路径却走了进程内降级 | 申请 `redis_backend` |
+| 跑 4 个 pytest 进程把内存吃光 (argon2 报 Memory allocation error) | 最多同时跑 2 个 |
 
----
+## 7. 新增用例的流程
 
-## 7. 新增用例流程（SOP）
-
-```
-1. 确定被测对象属于哪一层 → unit/api/integration/load
-2. 打开对应 templates/test_xxx_template.py 复制骨架
-3. 填 fixture（能复用的绝不手写）
-4. 三条腿各至少 1 条断言
-5. 本地 pytest 单文件跑通 → 再 run_all_tests.bat 全量
-6. pytest -v --cov=app.services.xxx tests/unit/test_xxx.py 看单模块覆盖率
-7. 覆盖率没比基线掉，提交
-```
+1. 判断属于哪一层 (第 1 节)。
+2. 生成骨架: `python test-platform/scripts/generate_case_template.py --module <名字> --type unit|integration|api`,
+   改掉 TODO, 删掉用不上的用例。
+3. 用公共 fixture 组数据 (第 2 节)。
+4. 三条腿各至少一条断言; 回归用例写清背景。
+5. 单文件跑通: `python -m pytest tests/<层>/test_xxx.py --no-cov -q`。
+6. 全量: `python -m pytest` (覆盖率及格线才会生效); 提交前跑 `ruff check` / `ruff format` 和 `python scripts/typecheck.py`。
+7. 改了检索、分块或提示词逻辑, 再跑一遍评估门禁 `python -m app.cli eval` (真实模型另外跑 `RAG_EVAL_PROVIDERS=local_model`)。

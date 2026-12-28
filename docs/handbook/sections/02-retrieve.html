@@ -1,0 +1,76 @@
+<section class="chapter">
+  <h2>第 3 章 检索: 向量 + 关键词, 怎么融合才算「相关」</h2>
+  <p>检索是 RAG 的心脏: 它决定大模型能「看到」什么。这一章是整个项目最值得精读的部分。</p>
+
+  <h3>3.1 两路候选, 各有所长</h3>
+  <ul>
+    <li><b>向量检索</b>: 认识语义 («怎么付款» ≈ «支付方式»), 但对编号、型号、人名这类「必须逐字命中」的查询不可靠, 小模型尤其如此。</li>
+    <li><b>BM25 (关键词)</b>: 精确匹配很强, 但换个说法就找不到。英文按词, 中文没有分词器, 就按<b>相邻两个字</b>组合 («退款政策» → 退款, 款政, 政策)。</li>
+  </ul>
+  {{code:backend/app/core/lexical.py|start=def tokenize(|end=return [token for token in tokens if token not in _STOPWORDS]|title=分词: 英文按词、数字串, 中文按双字}}
+  {{code:backend/app/services/retrieval_service.py|start=class BM25Index|end=self.idf: Dict[str, float] = {}|title=BM25: 一个纯 Python 的 Okapi BM25}}
+  {{code:backend/app/services/retrieval_service.py|start=    def score(self, query_tokens|end=        return result|title=BM25 打分: 罕见的词权重高 (idf), 词频饱和, 长文档略降权}}
+  <p>BM25 的直觉: 一个词在<em>这个</em>片段里出现得多、在整个库里<em>罕见</em>, 它就是重要的。<code>K1</code> 控制词频的饱和速度 (出现 10 次不是出现 1 次的 10 倍重要),
+  <code>B</code> 控制长文档的惩罚。索引按知识库建, 缓存在进程里, chunk 有增删时按 (条数, 最小 id, 最大 id) 这个戳判断要不要重建。</p>
+
+  <h3>3.2 相关性规则: 什么叫「这个片段可以用来回答」</h3>
+  {{code:backend/app/core/lexical.py|start=def lexical_coverage(|end=return matched / total if total else 0.0|title=关键词覆盖率: 查询内容有多大比例出现在片段里}}
+  <p>这个函数是整个系统里「不依赖向量的相关性证据」。中文按字算: 一个字算出现, 条件是它和相邻一个字组成的双字组合在片段里 (单个汉字信息量太低)。
+  它同时承担两个职责: ① 相关性下限的例外 (覆盖率 ≥ <code>RAG_KEYWORD_MIN_COVERAGE</code> 的片段, 即使余弦相似度不够也算相关);
+  ② BM25 候选<em>参与融合</em>的门槛 (3.3 节)。</p>
+
+  <h3>3.3 主流程: RetrievalService.search</h3>
+  {{code:backend/app/services/retrieval_service.py|start=        query = (query_text or "").strip()|end=        return hits|title=检索主流程 (全项目唯一的检索入口)}}
+  <p>一步一步看:</p>
+  <ol>
+    <li><b>权限</b>: 先确认调用者能读这个知识库 (除非调用方已经用别的办法证明过, 比如 webhook 令牌)。</li>
+    <li><b>对齐 embedding</b> (2.6 节), 然后把问题向量化 —— 走的是 <code>encode_query_async</code>, 会加 BGE 的检索指令。</li>
+    <li><b>两路候选</b>: 各取 <code>candidate_k</code> 条 (<code>max(top_k × 4, top_k + 10)</code>)。为什么比要返回的多取? 融合只看名次, 名次靠后的 «好候选» 可能被另一路拉上来。</li>
+    <li><b>回表核对</b> (<code>_hydrate</code>): 只认数据库里还在、且属于这个知识库的 chunk; 同时算每个候选的覆盖率; 关键词带出来但不在向量候选里的, 补算一次余弦 (后面过阈值要用)。</li>
+    <li><b>RRF 融合</b>: 关键词这一路<em>只收</em>覆盖率 ≥ 0.5 的候选。</li>
+    <li><b>相关性规则</b>: 余弦 ≥ 下限 <b>或</b> 覆盖率 ≥ 0.5, 二者其一。</li>
+    <li>排序、截断到 <code>top_k</code>, 可选的重排和合并。</li>
+  </ol>
+
+  <h3>3.4 融合: 为什么是 RRF, 为什么要门槛</h3>
+  {{code:backend/app/services/retrieval_service.py|start=def rrf_fuse(|end=    return ordered, {chunk_id|title=RRF: 只看名次}}
+  <p>RRF (Reciprocal Rank Fusion) 的公式很简单: 每个候选的分 = Σ 1 / (k + 它在每一路的名次), k = 60。两路都排第一的分最高 (归一化后是 1.0)。</p>
+  <div class="why">以前的做法是把余弦相似度和 BM25 分数加权相加, 再和一个「最小分数」比较。问题是两路的<b>量纲完全不同</b>: 余弦在 0 到 1 之间, BM25 没有上界。
+  同一个阈值对不同的查询、不同的库, 含义完全不同, 实际上从来不起作用。只看名次就没有这个问题 —— 这是 RRF 被广泛使用的原因。</div>
+
+  <div class="pit"><b>一个泛词的 BM25 命中, 压过了语义上的第一名。</b>评估时发现: 查询 «公司股票今天的股价是多少», BM25 把食堂文档 («公司食堂…») 排在关键词一路的第一名 ——
+  因为 «公司» 在这个库里只在两篇文档里出现, idf 很高。它和问题一点关系都没有, 却拿到了关键词一路的最高分, 融合后排到了前面。
+  修法: 关键词这一路只收覆盖率 ≥ 0.5 的候选 («字面上确实像» 的才算)。回归测试用一个精心构造的场景钉住了这个行为:</div>
+  {{code:backend/tests/integration/test_hybrid_retrieval.py|start=    async def test_bm25_hit_on_a_partial_match_cannot_outrank_the_real_match(|end=assert ungated[0].final_score == pytest.approx(1.0)|title=回归测试: 拿掉门槛, 问题就回来}}
+
+  <div class="pit"><b>我自己写的一个 bug, 靠评估集抓出来的。</b>重写融合逻辑时把 <code>lexical_coverage(query, content)</code> 写成了
+  <code>lexical_coverage(content, query)</code> —— 参数顺序反了。单元测试全绿 (它们测的是融合函数本身), 但评估集的 recall@1 从 0.469 掉到 0.122。
+  原因: 顺序反了之后算的是「片段有多大比例出现在查询里」, 一个长片段对短查询的覆盖率永远很低, 关键词这一路就全被门槛挡掉了。
+  教训: <b>质量指标是唯一能发现这类「逻辑没错、意图错了」的问题的东西</b>, 所以评估门禁必须和代码一起提交 (第 4 章、第 9 章)。</div>
+
+  <h3>3.5 相关性下限: 按模型标定</h3>
+  {{code:backend/app/core/config.py|start=    def min_score_for(|end=        return _BUILTIN_MIN_SCORE.get|title=下限的优先级: 配置里的 provider/模型 → provider → 内置值 → 全局}}
+  <p>下限太低: 没有答案的问题也被硬答; 太高: 该答的拒答。它<b>依赖于 embedding 模型</b> —— 字面哈希相关的查询只有 0.3~0.5, bge-small-zh 在 0.47~0.8 之间。
+  用给哈希标定的 0.35 去跑真实模型, 结果是「没有答案」的查询一半没有拒答。标定的方法见第 4 章 (对一组阈值扫一遍, 看召回和拒答率的拐点)。</p>
+  <table>
+    <tr><th>阈值</th><th>recall@1</th><th>recall@3</th><th>recall@5</th><th>拒答率</th></tr>
+    <tr><td>0.35</td><td>0.878</td><td>0.959</td><td>0.980</td><td>50%</td></tr>
+    <tr><td>0.40</td><td>0.878</td><td>0.959</td><td>0.959</td><td>75%</td></tr>
+    <tr><td><b>0.45</b></td><td><b>0.878</b></td><td><b>0.959</b></td><td><b>0.959</b></td><td><b>87.5%</b></td></tr>
+    <tr><td>0.54</td><td>0.816</td><td>0.857</td><td>0.857</td><td>100%</td></tr>
+    <tr><td>0.64</td><td>0.592</td><td>0.592</td><td>0.592</td><td>100%</td></tr>
+  </table>
+  <p>bge-small-zh-v1.5 的扫描结果: 0.45 是拐点 —— 再往上拒答率只多一点, 召回却开始明显掉。剩下的那条「没有答案却答了」的查询是 «什么是最好的编程语言»
+  (无关文档的最高分 0.52): 小模型分不清它和技术文档的区别, 这是模型能力的上限 (第 12 章)。</p>
+
+  <h3>3.6 分数的含义</h3>
+  <ul>
+    <li><code>vector_score</code>: 余弦相似度, 0 到 1。<b>判断相不相关看它和 keyword_score</b>。</li>
+    <li><code>keyword_score</code>: 覆盖率, 0 到 1。</li>
+    <li><code>final_score</code>: 混合检索时是 RRF 融合分 (归一化到 (0, 1]), 只用于<b>排序</b>, 不是相似度; 纯向量检索时等于 vector_score; 开了重排是重排模型的分。</li>
+  </ul>
+  <div class="why">把 final_score 和 vector_score 分开, 是因为以前接口把它们混在一起: 调用方拿到的「分数」有时是余弦、有时是加权和, 没法用来做判断。</div>
+
+  <div class="try">跑 <code>python -m app.cli eval --json /tmp/eval.json</code>, 在 JSON 里找一条「没达到预期」的查询,
+  对照 3.3 节的流程想一遍: 它是在哪一步被排错的 (候选没进? 融合排后了? 还是被下限滤掉了?)。把 <code>RAG_CANDIDATE_MULTIPLIER</code> 调到 8 再跑一次, 看 recall@5 有没有变化。</div>
+</section>

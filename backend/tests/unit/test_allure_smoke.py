@@ -8,6 +8,7 @@
 手动查看报告：
   allure serve reports/allure-results
 """
+
 import pytest
 
 

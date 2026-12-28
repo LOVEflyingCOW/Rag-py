@@ -5,12 +5,13 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from app.models.schemas._compat import ORMBaseModel, PYDANTIC_V2, field_validator
-from app.core.security import is_weak_password, contains_blocked_input
+from app.core.security import contains_blocked_input, is_weak_password
+from app.models.schemas._compat import PYDANTIC_V2, ORMBaseModel, field_validator
 
 
 class UserRegister(BaseModel):
     """用户注册请求"""
+
     username: str = Field(..., min_length=3, max_length=100, description="用户名 (3-100 字符)")
     email: Optional[str] = Field(None, max_length=255, description="邮箱")
     password: str = Field(..., min_length=6, max_length=128, description="密码 (6-128 字符)")
@@ -53,12 +54,14 @@ class UserRegister(BaseModel):
 
 class UserLogin(BaseModel):
     """用户登录请求"""
+
     username: str = Field(..., description="用户名")
     password: str = Field(..., description="密码")
 
 
 class UserInfo(ORMBaseModel):
     """用户信息响应"""
+
     id: int
     username: str
     email: Optional[str] = None
@@ -70,6 +73,7 @@ class UserInfo(ORMBaseModel):
 
 class TokenData(BaseModel):
     """Token 响应数据"""
+
     access_token: str
     refresh_token: Optional[str] = None
     token_type: str = "bearer"
@@ -79,14 +83,17 @@ class TokenData(BaseModel):
 
 class UserCreateResponse(BaseModel):
     """注册成功响应"""
+
     user: UserInfo
 
 
 class RefreshTokenRequest(BaseModel):
     """Refresh Token 请求"""
+
     refresh_token: str = Field(..., description="Refresh Token")
 
 
 class LogoutRequest(BaseModel):
     """登出请求"""
+
     refresh_token: Optional[str] = Field(None, description="Refresh Token (可选, 同时撤销)")

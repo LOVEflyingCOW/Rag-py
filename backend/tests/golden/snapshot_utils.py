@@ -1,234 +1,163 @@
-"""P1-O-1.5 · Snapshot 比对工具（通用，不依赖 RAG 项目）
+"""Snapshot 比对工具（通用，不依赖 RAG 项目）
 
 设计目标:
-  1. **稳定可复现**: 同样的输入两次跑 → 完全相同的 snapshot
-     - 移除 latency_ms 等不稳定字段
-     - 浮点数 round 到 6 位小数（避免浮点精度抖动）
-     - 列表顺序固定（按 query 排序）
-  2. **diff 友好**: snapshot 文件用 JSON indent=2, ensure_ascii=False，
-     方便 git diff / code review
-  3. **首次运行**: snapshot 文件不存在时，第一次跑自动生成基线
-  4. **更新基线**: 用 `--update-golden-snapshots` CLI 选项强制覆盖
+  1. **稳定可复现**: 序列化时 key 排序、固定缩进、LF 换行、UTF-8、保留中文
+     → 同样的数据在任何机器上写出逐字节相同的文件，git diff 里只有真实的变化
+  2. **hash**: 对规范化 JSON 求 SHA256（取前 16 位），日志里一眼看出基线有没有变
+  3. **diff 友好**: 基线和实际输出不一致时，先列出哪些条目变了，再给逐行的 unified diff
+  4. **更新基线**: 调用方在带 --update-golden-snapshots 时用 save_snapshot 覆盖文件，否则比对
 
-通用化说明:
-  - 本模块完全不依赖 RAG 项目，任何「跑一组输入 → 期望稳定输出」的测试都能用
-  - 调用方负责把业务结果转成 List[Dict]（key 都是基本类型），
-    本模块负责 normalize + hash + save/load + compare
+调用方负责:
+  - 把业务结果整理成只含基本类型（dict / list / str / int / float / bool / None）的结构
+  - 不把不稳定的东西（时间戳、自增 id）放进结果
+  - 在生成结果时就把浮点数 round 到稳定精度
+  本模块不做字段剔除，也不改任何数值。
+
+通用化说明: 任何「跑一组输入 → 期望稳定输出」的测试都能直接用；
+snapshot 的结构约定是 {"meta": {...配置信息...}, "<items_key>": {条目名: 结果}}。
 """
+
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
-import os
-from typing import Any, Dict, List, Tuple
+
+from pathlib import Path
+from typing import Any, Dict, List
+
+
+_INDENT = 2
+_UNIFIED_DIFF_CONTEXT = 3
+# diff 太长会把真正的差异淹掉，也会刷爆 CI 日志
+_DIFF_MAX_LINES = 150
+_MAX_DETAIL_LINES_PER_ITEM = 8
+_VALUE_PREVIEW_LENGTH = 200
 
 
 # ============================================================
-#  1. normalize: 把 RAG 结果转成「稳定可序列化」的字典
+#  1. 序列化: 稳定、可读
 # ============================================================
-# 这些字段在每次跑里都可能不同（耗时、时间戳、内存地址），必须剔除
-_UNSTABLE_FIELDS = frozenset({
-    "latency_ms",
-    "start_time",
-    "end_time",
-    "timestamp",
-    "created_at",
-    "updated_at",
-    "id",  # 自增 ID / 随机 chunk_id
-    "chunk_id",
-    "document_id",
-    "vector_index",
-    "index",
-})
+def stable_json(data: Any) -> str:
+    """规范化序列化: key 排序 + 固定缩进 + 保留非 ASCII 字符（中文 query 可读）+ 末尾换行
 
-# 浮点精度：round 到 6 位小数（足够区分，又避免浮点抖动）
-_FLOAT_PRECISION = 6
-
-
-def _normalize_value(value: Any) -> Any:
-    """递归规范化单个值：
-    - float → round 6 位
-    - dict → 删不稳定字段 + 递归
-    - list → 递归 + 排序（如果元素是 dict 按 json 字符串排序）
-    - str/int/bool/None → 原样
+    同样的数据无论 key 是什么顺序、在哪台机器上，输出都逐字节相同。
     """
-    if isinstance(value, bool):
-        # bool 必须在 int 之前判断（isinstance(True, int) == True）
-        return value
-    if isinstance(value, (int, str)) or value is None:
-        return value
-    if isinstance(value, float):
-        # 处理 NaN/Inf（json 不支持）
-        if value != value:  # NaN
-            return "NaN"
-        if value in (float("inf"), float("-inf")):
-            return "Inf" if value > 0 else "-Inf"
-        return round(value, _FLOAT_PRECISION)
-    if isinstance(value, dict):
-        return {k: _normalize_value(v) for k, v in value.items() if k not in _UNSTABLE_FIELDS}
-    if isinstance(value, (list, tuple)):
-        items = [_normalize_value(v) for v in value]
-        # 如果元素是 dict，按 json 字符串排序保证顺序稳定
-        if items and all(isinstance(x, dict) for x in items):
-            try:
-                items.sort(key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True))
-            except (TypeError, ValueError):
-                pass  # 不可排序就保持原顺序
-        return items
-    # 其他类型（set / bytes / object）→ str 兜底
-    return str(value)
-
-
-def normalize_result(result: Dict) -> Dict:
-    """规范化单个 RAG 结果，输出稳定可序列化的 dict。"""
-    return _normalize_value(result)  # type: ignore[return-value]
-
-
-def normalize_results(results: List[Dict]) -> List[Dict]:
-    """规范化结果列表：每个元素规范化 + 按 query 字段排序（保证顺序稳定）。"""
-    normalized = [_normalize_value(r) for r in results]
-    # 按 query 排序（如果有的话），保证列表顺序稳定
-    try:
-        normalized.sort(key=lambda x: x.get("query", "") if isinstance(x, dict) else "")
-    except (TypeError, ValueError):
-        pass
-    return normalized  # type: ignore[return-value]
+    return json.dumps(data, ensure_ascii=False, indent=_INDENT, sort_keys=True) + "\n"
 
 
 # ============================================================
-#  2. compute_hash: 计算稳定 hash（用于快速对比 + 报告展示）
+#  2. hash
 # ============================================================
 def compute_hash(data: Any) -> str:
-    """计算规范化后数据的 SHA256 hash（前 16 位）。
-
-    用途:
-      - snapshot 文件里记录 hash，CI 日志一眼看出有没有变化
-      - 测试报告里展示 hash 方便对比
-    """
-    normalized = _normalize_value(data)
-    # sort_keys=True 保证 dict key 顺序不影响 hash
-    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+    """规范化后数据的 SHA256（前 16 位）。key 顺序不影响结果。"""
+    payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 # ============================================================
-#  3. save / load: snapshot 文件 IO
+#  3. 文件 IO
 # ============================================================
-def save_snapshot(path: str, results: List[Dict], meta: Dict = None) -> str:
-    """保存 snapshot 到 JSON 文件。
-
-    文件结构:
-      {
-        "meta": {
-          "version": "1.0",
-          "hash": "<16位hash>",
-          "created_at": "<ISO时间>",
-          "provider_config": {...},  # 业务侧传入的配置快照
-          ...
-        },
-        "results": [<normalized result>, ...]
-      }
-
-    返回: 计算出的 hash
-    """
-    normalized = normalize_results(results)
-    snap_hash = compute_hash(normalized)
-
-    payload: Dict[str, Any] = {
-        "meta": {
-            "version": "1.0",
-            "hash": snap_hash,
-            "tool": "snapshot_utils.save_snapshot",
-            "note": "Golden Set RAG snapshot. 用 --update-golden-snapshots 重新生成。",
-        },
-        "results": normalized,
-    }
-    if meta:
-        payload["meta"].update(_normalize_value(meta))
-
-    # 确保目录存在
-    dir_path = os.path.dirname(path)
-    if dir_path:
-        os.makedirs(dir_path, exist_ok=True)
-
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=False)
-        f.write("\n")  # 末尾换行（POSIX 习惯，git diff 友好）
-
-    return snap_hash
+def save_snapshot(path, payload: Dict[str, Any]) -> None:
+    """把 snapshot 写成 JSON 文件（LF 换行，覆盖已有文件）"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(stable_json(payload), encoding="utf-8", newline="\n")
 
 
-def load_snapshot(path: str) -> Dict:
-    """加载 snapshot 文件。
-
-    返回结构: {"meta": {...}, "results": [...]}
-    文件不存在时抛 FileNotFoundError（调用方决定怎么处理）。
-    """
-    if not os.path.isfile(path):
-        raise FileNotFoundError("Snapshot 文件不存在: %s（首次运行请用 --update-golden-snapshots 生成）" % path)
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_snapshot(path) -> Dict[str, Any]:
+    """读取 snapshot 文件；文件不存在时抛 FileNotFoundError（调用方决定怎么处理）"""
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError("Snapshot 文件不存在: %s（用 --update-golden-snapshots 生成）" % source)
+    loaded: Dict[str, Any] = json.loads(source.read_text(encoding="utf-8"))
+    return loaded
 
 
 # ============================================================
-#  4. compare: 对比 expected vs actual
+#  4. diff
 # ============================================================
-def compare(expected: List[Dict], actual: List[Dict]) -> Tuple[bool, str]:
-    """对比两组结果是否等价（规范化后）。
+def _preview(value: Any) -> str:
+    """diff 里怎么展示一个值: 字符串原样给出（换行转义，保持「一个字段一行」），其它按 JSON 写法"""
+    if isinstance(value, str):
+        text = value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    else:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    if len(text) > _VALUE_PREVIEW_LENGTH:
+        return text[:_VALUE_PREVIEW_LENGTH] + "...(共 %d 字符)" % len(text)
+    return text
 
-    返回: (is_match, diff_message)
-      - is_match=True 时 diff_message=""
-      - is_match=False 时 diff_message 包含人类可读的差异描述
+
+def _changed_paths(expected: Any, actual: Any, prefix: str) -> List[str]:
+    """逐个列出两边不一样的字段，路径形如 meta.retrieval.top_k / queries['…'].hits[0].filename
+
+    两边都是映射 → 按 key 往下找; 两边是等长的列表 → 按下标往下找; 其它情况直接给出两边的值。
     """
-    norm_expected = normalize_results(expected)
-    norm_actual = normalize_results(actual)
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        lines: List[str] = []
+        for name in sorted(set(expected) | set(actual)):
+            if expected.get(name) != actual.get(name):
+                lines.extend(_changed_paths(expected.get(name), actual.get(name), "%s.%s" % (prefix, name)))
+        return lines
+    if isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
+        lines = []
+        for index, (expected_item, actual_item) in enumerate(zip(expected, actual)):
+            if expected_item != actual_item:
+                lines.extend(_changed_paths(expected_item, actual_item, "%s[%d]" % (prefix, index)))
+        return lines
+    return ["%s: snapshot=%s actual=%s" % (prefix, _preview(expected), _preview(actual))]
 
-    if norm_expected == norm_actual:
-        return True, ""
 
-    # 构造 diff 信息
-    hash_expected = compute_hash(norm_expected)
-    hash_actual = compute_hash(norm_actual)
+def _detail_lines(expected: Any, actual: Any, prefix: str) -> List[str]:
+    """一个条目的字段级差异（缩进后、条数有上限，结构整个变了时不会刷屏）"""
+    lines = _changed_paths(expected, actual, prefix)
+    if len(lines) > _MAX_DETAIL_LINES_PER_ITEM:
+        lines = lines[:_MAX_DETAIL_LINES_PER_ITEM] + ["…还有 %d 处不同" % (len(lines) - _MAX_DETAIL_LINES_PER_ITEM)]
+    return ["        " + line for line in lines]
 
-    # 找出第一个不同的 query
-    diff_lines = [
-        "Snapshot 不匹配！",
-        "  expected hash: %s" % hash_expected,
-        "  actual   hash: %s" % hash_actual,
-        "",
-    ]
 
-    # 按 query 对齐逐条对比
-    exp_by_q = {r.get("query", ""): r for r in norm_expected if isinstance(r, dict)}
-    act_by_q = {r.get("query", ""): r for r in norm_actual if isinstance(r, dict)}
+def diff_snapshots(expected: Dict[str, Any], actual: Dict[str, Any], *, items_key: str = "queries") -> str:
+    """对比基线和实际输出，返回人类可读的差异说明（一致时返回空串）。
 
-    all_queries = list(dict.fromkeys(list(exp_by_q.keys()) + list(act_by_q.keys())))
-    for q in all_queries:
-        e = exp_by_q.get(q)
-        a = act_by_q.get(q)
-        if e == a:
+    结构:
+      1. 一行一条列出哪些条目变了 / 多了 / 少了，以及 meta 之类的其它顶层字段哪里不一致
+      2. 每个变化的条目下面缩进列出具体是哪个字段（分数、文件名、回答……）变了
+      3. 最后附上整个文件的 unified diff（- 基线 / + 实际），带上下文
+    """
+    if expected == actual:
+        return ""
+
+    lines: List[str] = ["Snapshot 不匹配!"]
+    for key in sorted(set(expected) | set(actual)):
+        if key == items_key or expected.get(key) == actual.get(key):
             continue
-        if e is None:
-            diff_lines.append("  [+] 多出 query: %s" % q)
-        elif a is None:
-            diff_lines.append("  [-] 缺少 query: %s" % q)
-        else:
-            diff_lines.append("  [~] query 不一致: %s" % q)
-            # 找出具体字段差异
-            all_keys = set(e.keys()) | set(a.keys())
-            for k in sorted(all_keys):
-                ev = e.get(k, "<missing>")
-                av = a.get(k, "<missing>")
-                if ev != av:
-                    diff_lines.append("       %s:" % k)
-                    # 截断超长值，避免日志爆炸
-                    ev_str = json.dumps(ev, ensure_ascii=False, default=str)
-                    av_str = json.dumps(av, ensure_ascii=False, default=str)
-                    if len(ev_str) > 200:
-                        ev_str = ev_str[:200] + "..."
-                    if len(av_str) > 200:
-                        av_str = av_str[:200] + "..."
-                    diff_lines.append("         expected: %s" % ev_str)
-                    diff_lines.append("         actual  : %s" % av_str)
+        lines.append("  [~] %s 不一致" % key)
+        lines.extend(_detail_lines(expected.get(key), actual.get(key), key))
 
-    return False, "\n".join(diff_lines)
+    expected_items = expected.get(items_key)
+    actual_items = actual.get(items_key)
+    if isinstance(expected_items, dict) and isinstance(actual_items, dict):
+        for name in sorted(set(expected_items) | set(actual_items)):
+            if name not in actual_items:
+                lines.append("  [-] 缺少 %s: %s" % (items_key, name))
+            elif name not in expected_items:
+                lines.append("  [+] 多出 %s: %s" % (items_key, name))
+            elif expected_items[name] != actual_items[name]:
+                lines.append("  [~] %s 结果变化: %s" % (items_key, name))
+                lines.extend(_detail_lines(expected_items[name], actual_items[name], "%s[%r]" % (items_key, name)))
+
+    lines.append("")
+    lines.extend(
+        difflib.unified_diff(
+            stable_json(expected).splitlines(),
+            stable_json(actual).splitlines(),
+            fromfile="snapshot",
+            tofile="actual",
+            lineterm="",
+            n=_UNIFIED_DIFF_CONTEXT,
+        )
+    )
+    if len(lines) > _DIFF_MAX_LINES:
+        omitted = len(lines) - _DIFF_MAX_LINES
+        lines = lines[:_DIFF_MAX_LINES] + ["... (省略 %d 行; 完整差异见上面的条目列表)" % omitted]
+    return "\n".join(lines)

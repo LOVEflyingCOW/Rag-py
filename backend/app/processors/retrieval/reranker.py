@@ -25,19 +25,34 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
+import threading
 import time
-from typing import List, Dict, Any, Optional
+
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from app.core.logging import logger
 
 
-# 依赖检测
-try:
+if TYPE_CHECKING:  # 只用于类型标注; 运行时不导入
     from sentence_transformers import CrossEncoder
-    _HAS_CROSS_ENCODER = True
-except ImportError:
-    _HAS_CROSS_ENCODER = False
-    logger.info("sentence-transformers not available, reranker will use keyword fallback")
+
+
+def _cross_encoder_class():
+    """导入 sentence_transformers 的 CrossEncoder。
+
+    只在真正要加载模型时才调用: import sentence_transformers 会把 torch 和 transformers 一起拉起来,
+    实测在模块导入时做这件事会让应用启动多花十几秒 —— 哪怕根本没开重排。
+    没装时抛 ImportError。
+    """
+    from sentence_transformers import CrossEncoder  # noqa: PLC0415
+
+    return CrossEncoder
+
+
+class RerankerUnavailable(RuntimeError):
+    """本地 Cross-Encoder 不可用: 依赖没装, 或模型加载失败 (模型名不存在 / 网络不通 / 权重损坏)"""
 
 
 class BaseReranker:
@@ -81,22 +96,50 @@ class CrossEncoderReranker(BaseReranker):
         self.max_length = max_length
         self.device = device
         self._model: Optional[CrossEncoder] = None  # 懒加载
+        self._load_lock = threading.Lock()
+        # 模型加载失败后置为 True: 之后每次 rerank 直接走关键词重排, 不再重复尝试
+        # (否则网络不通时每次调用都要等一轮超时)
+        self._unavailable_reason: Optional[str] = None
+
+    @property
+    def using_fallback(self) -> bool:
+        """是否因为模型不可用而退回了关键词重排"""
+        return self._unavailable_reason is not None
 
     def _ensure_model(self):
-        """懒加载模型 (首次调用时加载)"""
-        if self._model is None:
-            if not _HAS_CROSS_ENCODER:
-                raise ImportError(
-                    "sentence-transformers not installed. "
-                    "Install with: pip install sentence-transformers"
-                )
+        """懒加载模型 (首次调用时加载)。不可用时抛 RerankerUnavailable。"""
+        if self._model is not None:
+            return
+        if self._unavailable_reason is not None:
+            raise RerankerUnavailable(self._unavailable_reason)
+        try:
+            cross_encoder = _cross_encoder_class()
+        except ImportError:
+            self._unavailable_reason = (
+                "sentence-transformers not installed. Install with: pip install -r requirements-ml.txt"
+            )
+            raise RerankerUnavailable(self._unavailable_reason) from None
+
+        with self._load_lock:
+            if self._model is not None:
+                return
             logger.info("Loading CrossEncoder model: %s", self.model_name)
             start = time.time()
-            self._model = CrossEncoder(
-                self.model_name,
-                max_length=self.max_length,
-                device=self.device,
-            )
+            try:
+                self._model = cross_encoder(
+                    self.model_name,
+                    max_length=self.max_length,
+                    device=self.device,
+                )
+            except Exception as e:
+                # 模型名不存在 / 离线 / 权重损坏: 对调用方来说都是「不可用」, 不是代码 bug
+                self._unavailable_reason = "failed to load CrossEncoder model %s: %s: %s" % (
+                    self.model_name,
+                    type(e).__name__,
+                    e,
+                )
+                logger.warning("CrossEncoder unavailable, using keyword fallback: %s", self._unavailable_reason)
+                raise RerankerUnavailable(self._unavailable_reason) from e
             elapsed = time.time() - start
             logger.info("CrossEncoder loaded in %.2fs", elapsed)
 
@@ -106,7 +149,7 @@ class CrossEncoderReranker(BaseReranker):
         documents: List[Dict[str, Any]],
         top_k: int = 5,
     ) -> List[Dict[str, Any]]:
-        """Cross-Encoder 精排
+        """Cross-Encoder 精排; 模型不可用时降级为关键词重排
 
         Args:
             query: 查询文本
@@ -119,19 +162,35 @@ class CrossEncoderReranker(BaseReranker):
         if not documents:
             return []
 
-        if not _HAS_CROSS_ENCODER:
+        if self._unavailable_reason is not None:
             # 降级到关键词重排
-            return await KeywordReranker().rerank(query, documents, top_k)
+            return await self._fallback(query, documents, top_k)
 
         # 在线程池中执行 (模型推理是 CPU 密集型)
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            self._rerank_sync,
-            query,
-            documents,
-            top_k,
-        )
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(
+                None,
+                self._rerank_sync,
+                query,
+                documents,
+                top_k,
+            )
+        except RerankerUnavailable as e:
+            logger.warning("CrossEncoder rerank unavailable (%s), using keyword fallback", e)
+            return await self._fallback(query, documents, top_k)
+
+    async def _fallback(
+        self,
+        query: str,
+        documents: List[Dict[str, Any]],
+        top_k: int,
+    ) -> List[Dict[str, Any]]:
+        """关键词重排兜底; 结果上标记 reranker="keyword" 以便排查"""
+        results = await KeywordReranker().rerank(query, documents, top_k)
+        for doc in results:
+            doc.setdefault("reranker", "keyword")
+        return results
 
     def _rerank_sync(
         self,
@@ -161,9 +220,8 @@ class CrossEncoderReranker(BaseReranker):
         scored_docs = []
         for doc, score in zip(documents, scores):
             # CrossEncoder 输出的是 logit, 通过 sigmoid 转为 0-1
-            import math
             rerank_score = 1.0 / (1.0 + math.exp(-float(score)))
-            doc_with_score = {**doc, "rerank_score": rerank_score}
+            doc_with_score = {**doc, "rerank_score": rerank_score, "reranker": "cross-encoder"}
             scored_docs.append(doc_with_score)
 
         # 按 rerank_score 降序排序
@@ -186,15 +244,11 @@ class KeywordReranker(BaseReranker):
     @staticmethod
     def _extract_keywords(text: str) -> List[str]:
         """提取关键词 (中英文混合)"""
-        import re
         keywords = []
         # 英文单词
-        for w in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", text):
-            keywords.append(w.lower())
+        keywords.extend(w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9\-]{2,}", text))
         # 中文双字组合
-        for seg in re.findall(r"[\u4e00-\u9fa5]+", text):
-            for i in range(len(seg) - 1):
-                keywords.append(seg[i:i + 2])
+        keywords.extend(seg[i : i + 2] for seg in re.findall(r"[\u4e00-\u9fa5]+", text) for i in range(len(seg) - 1))
         return list(set(keywords))
 
     async def rerank(
@@ -257,13 +311,17 @@ class RerankerFactory:
         Returns:
             Reranker 实例 (CrossEncoder 或降级方案)
         """
-        if _HAS_CROSS_ENCODER:
+        if sentence_transformers_installed():
             return CrossEncoderReranker(model_name=model_name, device=device)
-        else:
-            logger.warning(
-                "sentence-transformers not available, using keyword reranker"
-            )
-            return KeywordReranker()
+        logger.warning("sentence-transformers not available, using keyword reranker")
+        return KeywordReranker()
+
+
+def sentence_transformers_installed() -> bool:
+    """sentence-transformers 装了没有。只查包在不在这里, 不会真的 import 它 (import 很慢)。"""
+    import importlib.util
+
+    return importlib.util.find_spec("sentence_transformers") is not None
 
 
 # 全局单例
@@ -286,5 +344,6 @@ __all__ = [
     "CrossEncoderReranker",
     "KeywordReranker",
     "RerankerFactory",
+    "RerankerUnavailable",
     "get_reranker",
 ]

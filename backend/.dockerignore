@@ -1,23 +1,57 @@
-# .dockerignore — 排除不需要的文件, 减小构建上下文
+# .dockerignore — 不进入镜像构建上下文的东西 (镜像里只需要 app/、alembic/ 和运行时锁定文件)
+
+# 版本控制 / 编辑器 / 系统
 .git
 .gitignore
-.venv
+.idea/
+.vscode/
+.DS_Store
+
+# Python 缓存与虚拟环境
 __pycache__
 *.pyc
 *.pyo
 *.pyd
 .Python
 *.egg-info
+.venv
+venv
+env
+
+# 工具缓存与报告
 .pytest_cache
 .mypy_cache
 .ruff_cache
-data/
-docs/
-tests/
-*.md
-*.log
+.hypothesis
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
+reports
+allure-results
+
+# 本地配置与本地数据 (镜像里的配置一律来自环境变量)
 .env
-.env.local
-test_*.py
-*_test.py
-debug_*.py
+.env.*
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# 只在宿主机上有用的东西 (镜像的入口是 CMD, 不需要启动脚本 / pytest 配置 / Windows 锁定文件)
+start.py
+pytest.ini
+requirements.txt
+requirements.in
+.dockerignore
+
+# 测试 / 文档 / 开发工具 (测试依赖、类型检查、压测都不进镜像)
+tests/
+docs/
+scripts/
+*.md
+requirements-dev*
+requirements-ml*
+mypy-baseline.txt

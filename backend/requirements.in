@@ -1,0 +1,83 @@
+# ======================================================================
+#  RAG-PY 运行时依赖（API 服务）— 直接依赖清单
+# ======================================================================
+# 这里只写「直接依赖」和合理的版本范围，全部传递依赖的精确版本由工具生成到
+# requirements*.txt。生成的文件不要手改。
+#
+# 三组依赖, 每组一个源清单 (*.in), 由 uv 编译出锁定全部传递依赖的 *.txt:
+#   requirements.in        运行时 (API 镜像)
+#   requirements-ml.in     运行时 + 本地模型 (sentence-transformers / torch), 按需
+#   requirements-dev.in    运行时 + 开发与测试工具 (不含 torch)
+#
+# 锁定文件 (*.txt) 不要手改。运行时和开发两组各有 Windows 版 (无后缀, 本地开发用)
+# 和 Linux 版 (-linux 后缀, Docker 镜像和 CI 用) — Windows 上解析不出 uvloop 这类
+# 只在 Linux 安装的包。本地模型组只有 Windows 版, Linux 上按 requirements-ml.in
+# 里的说明现装 (CPU 版 torch 要走 PyTorch 自己的索引)。
+#
+# 重新生成 (在 backend/ 下执行; uv 按 VIRTUAL_ENV 指向的解释器解析, 所以先激活项目 venv):
+#   uv pip compile requirements.in     -o requirements.txt
+#   uv pip compile requirements-ml.in  -o requirements-ml.txt
+#   uv pip compile requirements-dev.in -o requirements-dev.txt
+#   uv pip compile requirements.in     -o requirements-linux.txt     --python-platform x86_64-manylinux_2_28 --python-version 3.11.9
+#   uv pip compile requirements-dev.in -o requirements-dev-linux.txt --python-platform x86_64-manylinux_2_28 --python-version 3.11.9
+#
+# 安装:
+#   pip install -r requirements.txt                          # API 服务
+#   pip install -r requirements-ml.txt                       # 需要本地模型的进程
+#   pip install -r requirements-dev.txt                      # 开发与测试
+#   pip install -r requirements-dev.txt -r requirements-ml.txt   # 开发 + 本地模型
+#
+# 版本约束的原因:
+#   - pydantic 1.x     项目的 Schema 全部按 v1 写法（class Config、from_orm 等）
+#   - fastapi <0.105   0.105 起转向 pydantic v2 / starlette 0.28+
+#   - celery >=5.4     5.3 及以下在 Python 3.12 无法导入（kombu 调用了 entry_points().get）
+#   - numpy <2         与 torch 一起验证过的组合 (本地 embedding 按它生成向量)
+#
+# 文档解析 (.pdf / .docx) 的依赖属于运行时: 接口把这两种类型列为支持格式,
+# 少了它们上传会得到「解析 PDF 需要 pypdf」的 failed —— 所以不放可选依赖里。
+# ======================================================================
+
+# ===== Web Framework =====
+fastapi>=0.100,<0.105
+uvicorn[standard]>=0.20
+python-multipart>=0.0.5      # Form / File 上传需要
+
+# ===== Database (PostgreSQL + async) =====
+sqlalchemy[asyncio]>=2.0,<2.1
+asyncpg>=0.29
+aiosqlite>=0.20
+psycopg2-binary>=2.9
+alembic>=1.13
+pgvector>=0.3
+
+# ===== Cache & Queue =====
+redis>=5.0
+celery>=5.4,<5.6
+
+# ===== HTTP client =====
+httpx>=0.24                        # LLM / 远程 embedding API
+
+# ===== Document parsing =====
+pypdf>=4.0                        # .pdf
+python-docx>=1.1                    # .docx
+
+# ===== Vector search =====
+# 向量存在数据库里 (PostgreSQL: pgvector; SQLite: JSON 列), 关键词检索是纯 Python 的 BM25,
+# 不需要 faiss / rank-bm25 这类本地索引库。
+numpy>=1.21,<2.0
+
+# ===== Security (Phase 2) =====
+argon2-cffi>=23.1
+PyJWT[crypto]>=2.8
+
+# ===== Observability (Phase 5) =====
+structlog>=24.1
+prometheus-client>=0.19
+opentelemetry-api>=1.20
+opentelemetry-sdk>=1.20
+opentelemetry-exporter-otlp-proto-grpc>=1.20
+
+# ===== Utils =====
+python-dotenv>=0.20             # pydantic Settings 读 .env 靠它 (不直接 import)
+pydantic>=1.10,<2.0
+typing_extensions>=4.4    # Py3.11 兼容: Protocol / Self / Literal 等后移特性

@@ -5,13 +5,16 @@
 本地跑:
   pytest tests/load -m load --no-cov
 """
+
 from __future__ import annotations
 
 import asyncio
 import sys
+
 from pathlib import Path
 
 import pytest
+
 
 BACKEND = Path(__file__).resolve().parents[2]
 if str(BACKEND) not in sys.path:
@@ -42,6 +45,7 @@ class TestConcurrentAuthRegister:
 
     async def test_concurrent_dup_username_50_workers(self, api_client):
         import random
+
         username = "load_test_dup_user_%d" % random.randint(1, 1_000_000)
         payload = {
             "username": username,

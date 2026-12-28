@@ -1,0 +1,61 @@
+<section class="chapter">
+  <h2>第 11 章 编写顺序: 先做什么, 后做什么, 为什么</h2>
+
+  <h3>11.1 从零搭一个 RAG 服务, 推荐的顺序</h3>
+  <p>这个顺序不是随意的: 每一步都为下一步提供「可验证的东西」。跳步的代价通常是返工 —— 这个项目接手时的很多缺陷 (D1、D2、D10) 本质上都是「先写了功能, 后补数据层」留下的。</p>
+  <table>
+    <tr><th>顺序</th><th>做什么</th><th>做完之后你得到了什么</th><th>为什么必须在这时做</th></tr>
+    <tr><td>1</td><td>数据模型 (实体、迁移)</td><td>一张 <code>chunks</code> 表, 向量是其中一列</td><td>一切数据都落在这里; 维度、索引、外键现在定, 后面不用返工</td></tr>
+    <tr><td>2</td><td>入库: 解析 → 分块 → 向量化 → 存储</td><td>能上传文档, 库里有 chunk 和向量</td><td>没有数据就没法测检索; 分块和 embedding 的选择在这里定</td></tr>
+    <tr><td>3</td><td>检索: 向量 + 关键词 + 融合 + 相关性规则</td><td>一个问题 → 一组相关的片段</td><td>它是 RAG 的心脏, 其它一切 (问答、Agent、集成) 都复用它</td></tr>
+    <tr><td>4</td><td>评估集和指标</td><td>一个数字告诉你检索好不好</td><td><b>越早越好</b>: 没有它, 第 3 步的每一次改动都是盲改; 这个项目是把评估补上之后才发现哈希向量的问题的</td></tr>
+    <tr><td>5</td><td>生成: 上下文、提示词、拒答、引用核对</td><td>一个能回答、会拒答、引用可信的接口</td><td>有了可靠的检索才谈得上可靠的回答</td></tr>
+    <tr><td>6</td><td>权限与安全 (认证、角色、归属、限流、审计)</td><td>不该看的人看不了</td><td>功能稳定后再加安全, 边界清楚; 但<b>上线前必须有</b></td></tr>
+    <tr><td>7</td><td>后台任务与降级 (Celery、Redis)</td><td>大文件不阻塞请求, 依赖挂了也能跑</td><td>是性能和可靠性需求, 建在已经正确的功能之上</td></tr>
+    <tr><td>8</td><td>可观测性 (探针、指标、日志)</td><td>出问题时能看到</td><td>有了真实流量 / 故障场景, 才知道该观测什么</td></tr>
+    <tr><td>9</td><td>测试平台与 CI</td><td>每一次改动都被验证</td><td>贯穿始终, 但<b>在第一次大重构之前必须成型</b>: 这次路线图就是先把 M4-1 到 M4-3 提前, 给后面的架构改动提供保护</td></tr>
+    <tr><td>10</td><td>文档与决策记录</td><td>别人 (和三个月后的你) 能看懂</td><td>决定做出来的当时写最准; 这个项目把 28 个缺陷和每条决策都记了下来</td></tr>
+  </table>
+
+  <h3>11.2 一个源码文件里面, 为什么是这个顺序</h3>
+  <p>随便打开项目里的一个 service 文件, 几乎都是这个结构:</p>
+  <pre><code>"""模块做什么 (docstring, 含流程说明)"""
+from __future__ import annotations
+import ...                         # 标准库
+from ... import ...                # 第三方 / 项目内
+CONSTANT = ...                     # 常量、正则、配置默认值
+@dataclass class 小数据结构
+class 主要的类
+def 辅助函数 (纯函数)
+__all__ = [...]                     # 对外导出什么</code></pre>
+  <ul>
+    <li><b>docstring 先写</b>: 读代码的人先看文件头就知道这个模块的流程和坑在哪 (比如 <code>retrieval_service.py</code> 的文件头列了 7 步检索流程和每个分数的含义)。</li>
+    <li><b>常量在类之前</b>: 类的方法在<em>运行</em>时才读常量, 但把常量放前面, 读代码的人先看到 «可调的旋钮» (<code>RRF_K = 60</code>、<code>REJECT_TEXT</code>)。</li>
+    <li><b>小的数据结构在主要类之前</b>: 类的类型标注要引用它们。</li>
+    <li><b>纯函数 (逻辑) 放在能独立测试的位置</b>: 像 <code>embedding_stale</code> 和 <code>rrf_fuse</code> 被特意抽成不碰数据库的纯函数, 入库和检索两条路共用一份规则, 测试也不需要数据库。</li>
+    <li><b><code>__all__</code> 放最后</b>: 它是这个模块的 «目录»。</li>
+  </ul>
+
+  <h3>11.3 怎么读这个项目的源码</h3>
+  <ol>
+    <li><code>backend/app/main.py</code> (60 行) —— 应用怎么装配的。</li>
+    <li><code>backend/app/models/entities/document.py</code> —— 数据长什么样 (先看 <code>DocumentChunk</code>)。</li>
+    <li><code>backend/app/services/retrieval_service.py</code> —— 最核心的一份代码, 读三遍: 先读文件头的流程说明, 再读 <code>search()</code>, 再读 <code>rrf_fuse()</code> 和 <code>BM25Index</code>。</li>
+    <li><code>backend/app/services/ingestion.py</code> 的 <code>process_document</code> —— 数据怎么进来的。</li>
+    <li><code>backend/app/services/chat_service.py</code> —— 片段怎么变成回答。</li>
+    <li><code>backend/app/api/dependencies.py</code> 和 <code>backend/app/models/reference_data.py</code> —— 权限。</li>
+    <li><code>backend/tests/integration/test_hybrid_retrieval.py</code> —— 读完逻辑读测试: 每一条测试都在告诉你 «系统承诺了什么»。</li>
+    <li><code>docs/adr/</code> —— 最后看决策记录, 把前面的 «为什么» 串起来。</li>
+  </ol>
+
+  <h3>11.4 改代码的顺序: 一个安全的工作流</h3>
+  <ol>
+    <li><b>先写一个会失败的测试</b> (复现问题或描述期望)。</li>
+    <li>改代码让它通过; 如果涉及检索 / 分块 / 提示词, 跑 <code>python -m app.cli eval</code> 看指标。</li>
+    <li>跑相关层的测试, 再跑全量 (<code>python -m pytest</code>), 改了数据层的话在 PostgreSQL 上也跑一遍。</li>
+    <li><code>ruff check</code> / <code>ruff format</code> / <code>python scripts/typecheck.py</code>。</li>
+    <li>更新受影响的文档 (评估集阈值、运维手册、路线图的状态和进展记录) —— 文档也是代码的一部分。</li>
+  </ol>
+  <div class="why">这个工作流里最容易被跳过的是第 1 步和第 5 步。第 1 步跳了, 你永远不知道修的是不是真问题 (这个项目里好几个 bug 都是先写复现测试才定位到的);
+  第 5 步跳了, 三个月后没人知道阈值 0.45 是怎么来的。</div>
+</section>

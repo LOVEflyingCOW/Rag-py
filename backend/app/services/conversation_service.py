@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """对话服务 —— 持久化用户的多轮对话历史
 
 说明:
@@ -8,16 +6,20 @@ from __future__ import annotations
 - 为 RAG 提供历史上下文 + 后续检索优化依据
 """
 
-from typing import List, Optional, Dict, Any
-from datetime import datetime
+from __future__ import annotations
+
 import json
 
-from sqlalchemy import select, delete, func
+from collections.abc import Sequence
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
+from app.core.clock import utcnow
 from app.core.logging import logger
-from app.models.entities.conversation import Conversation, ChatMessageRecord as Message
+from app.models.entities.conversation import ChatMessageRecord as Message
+from app.models.entities.conversation import Conversation
 from app.processors import ChatMessage as LlmChatMessage
 from app.services.access import kb_readable
 
@@ -54,15 +56,11 @@ class ConversationService:
         total = result.scalar()
         if total >= self.MAX_CONVERSATIONS_PER_USER:
             result = await self.db.execute(
-                select(Conversation)
-                .where(Conversation.user_id == user_id)
-                .order_by(Conversation.updated_at.asc())
+                select(Conversation).where(Conversation.user_id == user_id).order_by(Conversation.updated_at.asc())
             )
             oldest = result.scalars().first()
             if oldest:
-                await self.db.execute(
-                    delete(Message).where(Message.conversation_id == oldest.id)
-                )
+                await self.db.execute(delete(Message).where(Message.conversation_id == oldest.id))
                 await self.db.delete(oldest)
                 await self.db.commit()
                 logger.info("ConversationService: 清理用户 %d 最旧的会话 %d", user_id, oldest.id)
@@ -89,21 +87,21 @@ class ConversationService:
         result = await self.db.execute(stmt)
         out: List[Dict[str, Any]] = []
         for c, msg_count in result.all():
-            out.append({
-                "id": c.id,
-                "title": c.title,
-                "knowledge_base_id": c.knowledge_base_id,
-                "created_at": c.created_at,
-                "updated_at": c.updated_at,
-                "message_count": msg_count,
-            })
+            out.append(
+                {
+                    "id": c.id,
+                    "title": c.title,
+                    "knowledge_base_id": c.knowledge_base_id,
+                    "created_at": c.created_at,
+                    "updated_at": c.updated_at,
+                    "message_count": msg_count,
+                }
+            )
         return out
 
     async def get_conversation(self, conv_id: int, user_id: Optional[int]) -> Optional[Conversation]:
         """获取单个会话（带所属校验；user_id=None 表示已在外部校验过）"""
-        result = await self.db.execute(
-            select(Conversation).where(Conversation.id == conv_id)
-        )
+        result = await self.db.execute(select(Conversation).where(Conversation.id == conv_id))
         conv = result.scalars().first()
         if conv is None:
             return None
@@ -116,7 +114,7 @@ class ConversationService:
         if conv is None:
             return None
         conv.title = (new_title or "")[:80] or "新对话"
-        conv.updated_at = datetime.utcnow()
+        conv.updated_at = utcnow()
         await self.db.commit()
         await self.db.refresh(conv)
         return conv
@@ -131,15 +129,15 @@ class ConversationService:
         return True
 
     # ---------- 消息: 追加 / 查询 ----------
-    async def append_user_message(self, conv_id: int, content: str, user_id: int,
-                          extra: Optional[Dict[str, Any]] = None) -> Optional[Message]:
+    async def append_user_message(
+        self, conv_id: int, content: str, user_id: int, extra: Optional[Dict[str, Any]] = None
+    ) -> Optional[Message]:
         """追加一条 user 消息"""
         conv = await self.get_conversation(conv_id, user_id)
         if conv is None:
             return None
-        msg = await self._append_message(
-            conv_id=conv.id, role="user", content=content, extra=extra)
-        conv.updated_at = datetime.utcnow()
+        msg = await self._append_message(conv_id=conv.id, role="user", content=content, extra=extra)
+        conv.updated_at = utcnow()
         cnt_result = await self.db.execute(
             select(func.count()).select_from(Message).where(Message.conversation_id == conv.id)
         )
@@ -160,14 +158,14 @@ class ConversationService:
         conv = await self.get_conversation(conv_id, user_id)
         if conv is None:
             return None
-        msg = await self._append_message(conv_id=conv.id, role="assistant",
-                                   content=content, extra=extra)
-        conv.updated_at = datetime.utcnow()
+        msg = await self._append_message(conv_id=conv.id, role="assistant", content=content, extra=extra)
+        conv.updated_at = utcnow()
         await self.db.commit()
         return msg
 
-    async def _append_message(self, conv_id: int, role: str, content: str,
-                        extra: Optional[Dict[str, Any]] = None) -> Message:
+    async def _append_message(
+        self, conv_id: int, role: str, content: str, extra: Optional[Dict[str, Any]] = None
+    ) -> Message:
         msg = Message(
             conversation_id=conv_id,
             role=role,
@@ -197,17 +195,32 @@ class ConversationService:
         await self.db.refresh(msg)
         return msg
 
-    async def get_messages(self, conv_id: int, user_id: int,
-                    limit: int = 50) -> List[Dict[str, Any]]:
-        """获取一个会话的消息列表（最新的在末尾）"""
+    async def get_messages(
+        self,
+        conv_id: int,
+        user_id: int,
+        limit: int = 50,
+        roles: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """获取一个会话最近 limit 条消息（按时间顺序，最新的在末尾）
+
+        先按倒序取出最近的 limit 条, 再按正序返回。
+        以前的写法是「升序 + limit」, 取到的是最早的 limit 条: 会话一长, 接口和 LLM 上下文里
+        看到的永远是开头那几条, 最新聊的内容反而看不到。
+
+        Args:
+            roles: 只要这些角色的消息 (在 SQL 里过滤, 非对话消息不会占掉 limit 的名额)
+        """
         conv = await self.get_conversation(conv_id, user_id)
         if conv is None:
             return []
+        limit = max(1, int(limit))
+        conditions = [Message.conversation_id == conv.id]
+        if roles:
+            conditions.append(Message.role.in_(tuple(roles)))
+        latest_ids = select(Message.id).where(*conditions).order_by(Message.id.desc()).limit(limit).subquery()
         result = await self.db.execute(
-            select(Message)
-            .where(Message.conversation_id == conv.id)
-            .order_by(Message.id.asc())
-            .limit(limit)
+            select(Message).where(Message.id.in_(select(latest_ids.c.id))).order_by(Message.id.asc())
         )
         msgs = result.scalars().all()
         out: List[Dict[str, Any]] = []
@@ -216,14 +229,16 @@ class ConversationService:
                 meta = json.loads(m.retrieved_contexts) if m.retrieved_contexts else {}
             except Exception:
                 meta = {}
-            out.append({
-                "id": m.id,
-                "conversation_id": m.conversation_id,
-                "role": m.role,
-                "content": m.content,
-                "metadata": meta,
-                "created_at": m.created_at,
-            })
+            out.append(
+                {
+                    "id": m.id,
+                    "conversation_id": m.conversation_id,
+                    "role": m.role,
+                    "content": m.content,
+                    "metadata": meta,
+                    "created_at": m.created_at,
+                }
+            )
         return out
 
     async def get_llm_context(
@@ -232,13 +247,9 @@ class ConversationService:
         user_id: int,
         max_turns: int = 6,
     ) -> List[LlmChatMessage]:
-        """获取给 LLM 作为上下文的最近若干轮对话"""
-        raw = await self.get_messages(conv_id, user_id, limit=max_turns * 2)
-        ctx: List[LlmChatMessage] = []
-        for m in raw:
-            if m["role"] in ("user", "assistant", "system"):
-                ctx.append(LlmChatMessage(role=m["role"], content=m["content"]))
-        return ctx[-max_turns * 2:]
+        """获取给 LLM 作为上下文的最近若干轮对话 (只有 user / assistant 两种角色)"""
+        messages = await self.get_messages(conv_id, user_id, limit=max_turns * 2, roles=("user", "assistant"))
+        return [LlmChatMessage(role=m["role"], content=m["content"]) for m in messages]
 
 
 __all__ = ["ConversationService"]

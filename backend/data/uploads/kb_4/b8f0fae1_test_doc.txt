@@ -1,3 +1,0 @@
-This is a test document about artificial intelligence and RAG systems.
-RAG stands for Retrieval-Augmented Generation.
-It combines information retrieval with text generation.

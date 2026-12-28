@@ -3,29 +3,33 @@
 对应模块: app.processors.document.chunker_factory
 纯逻辑无外部依赖。不覆盖 sentence-transformers 相关特性 (放 integration 层)。
 """
+
 from __future__ import annotations
 
 import sys
+
 from pathlib import Path
 
 import pytest
+
 
 BACKEND = Path(__file__).resolve().parents[2]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from app.processors.document.chunker_factory import (  # noqa: E402
-    ChunkResult,
-    RecursiveCharacterChunker,
-    MarkdownStructureChunker,
-    SemanticChunkerAdapter,
     ChunkerFactory,
+    ChunkResult,
+    MarkdownStructureChunker,
+    RecursiveCharacterChunker,
+    SemanticChunkerAdapter,
 )
 
 
 # ============================================================
 #  RecursiveCharacterChunker
 # ============================================================
+
 
 class TestRecursiveCharacterChunker:
     def test_empty_input_returns_empty(self):
@@ -54,7 +58,7 @@ class TestRecursiveCharacterChunker:
         # 基本断言: 至少多块, 每块不超过 chunk_size + 点容差, 首尾索引单调
         assert len(chunks) >= 2
         lens = [len(c.content) for c in chunks]
-        assert all(l <= 80 + 20 for l in lens)  # +容差是 overlap 导致
+        assert all(length <= 80 + 20 for length in lens)  # +容差是 overlap 导致
         indices = [c.index for c in chunks]
         assert indices == sorted(indices)
 
@@ -67,6 +71,7 @@ class TestRecursiveCharacterChunker:
 # ============================================================
 #  MarkdownStructureChunker
 # ============================================================
+
 
 class TestMarkdownStructureChunker:
     MD_SAMPLE = """# 总标题
@@ -114,6 +119,7 @@ pip install x
 #  SemanticChunkerAdapter (适配器层, 纯接口验证)
 # ============================================================
 
+
 class TestSemanticChunkerAdapter:
     def test_empty_returns_empty(self):
         assert SemanticChunkerAdapter().split("") == []
@@ -130,6 +136,7 @@ class TestSemanticChunkerAdapter:
 # ============================================================
 #  Factory
 # ============================================================
+
 
 class TestChunkerFactory:
     def test_create_recursive(self):

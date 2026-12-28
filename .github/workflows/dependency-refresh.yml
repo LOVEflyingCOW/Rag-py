@@ -1,0 +1,68 @@
+# ============================================================
+#  依赖刷新 — 每周把锁定文件重新解析一遍, 有更新就开 PR
+#
+#  锁定文件 (backend/requirements*.txt) 是 uv 从源清单 (*.in) 编译出来的精确版本。
+#  源清单里写的是版本范围, 范围内的新版本 (含安全补丁) 不会自己进来 —— 这个 workflow
+#  每周跑一次 `uv pip compile`, 结果有变化就开一个 PR。
+#
+#  PR 上的 CI (test 矩阵: PostgreSQL + Redis; docker 构建) 就是这批新版本的验收:
+#  CI 绿了再合, 不合就什么都不变。平时想手动刷新: Actions 页面 Run workflow。
+# ============================================================
+
+name: Dependency refresh
+
+on:
+  schedule:
+    - cron: "23 3 * * 1" # 每周一 03:23 UTC (避开整点, GitHub 的定时任务在整点最挤)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependency-refresh
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    name: Recompile lock files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        run: python -m pip install "uv>=0.5"
+
+      # uv 按 VIRTUAL_ENV 指向的解释器解析依赖, 所以要先建一个 venv 并激活
+      # (建在仓库外面, 免得被下面的 git add -A 带进提交)
+      - name: Recompile lock files
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          uv pip compile requirements.in     -o requirements.txt
+          uv pip compile requirements-ml.in  -o requirements-ml.txt
+          uv pip compile requirements-dev.in -o requirements-dev.txt
+          uv pip compile requirements.in     -o requirements-linux.txt     --python-platform x86_64-manylinux_2_28 --python-version 3.11.9
+          uv pip compile requirements-dev.in -o requirements-dev-linux.txt --python-platform x86_64-manylinux_2_28 --python-version 3.11.9
+
+      - name: Open a pull request when the lock files changed
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: deps/lock-refresh
+          delete-branch: true
+          commit-message: "chore(deps): refresh backend/requirements*.txt"
+          title: "chore(deps): 每周依赖锁定文件刷新"
+          body: |
+            自动重新解析 `backend/requirements*.txt`：不改动 `*.in` 里的版本范围，
+            只取范围内的新版本（含安全补丁）。
+
+            **合并前确认 CI 全绿** —— test 矩阵（PostgreSQL + Redis）和 docker 构建就是这次升级的验收。
+            逐个看 diff 里有没有不想要的跳版本；有就回 `*.in` 里收紧范围再重新编译。
+          labels: dependencies

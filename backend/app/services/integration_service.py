@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """外部渠道集成服务 —— 接入 Shopify / 微信 / Slack / 通用 Webhook 等客服场景
 
 核心能力:
@@ -25,19 +23,16 @@ from __future__ import annotations
      customer → Shopify Storefront → (App Proxy) → /integration/shopify
 """
 
+from __future__ import annotations
+
 import json
-import time
-import hashlib
-import hmac
-from typing import List, Optional, Dict, Any
-from datetime import datetime
+
 from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.logging import logger
-from app.models.entities.knowledge_base import KnowledgeBase
 
 
 # ============ 渠道类型枚举 ============
@@ -53,28 +48,38 @@ VALID_CHANNELS = {CHANNEL_SHOPIFY, CHANNEL_GENERIC, CHANNEL_WECHAT, CHANNEL_SLAC
 
 # Shopify 订单 / 产品同步主题 (webhook X-Shopify-Topic)
 SHOPIFY_ORDER_TOPICS = {
-    "orders/create", "orders/update", "orders/updated", "orders/cancelled",
-    "orders/fulfilled", "orders/paid", "orders/partially_fulfilled",
+    "orders/create",
+    "orders/update",
+    "orders/updated",
+    "orders/cancelled",
+    "orders/fulfilled",
+    "orders/paid",
+    "orders/partially_fulfilled",
 }
 
 SHOPIFY_PRODUCT_TOPICS = {
-    "products/create", "products/update", "products/updated", "products/delete",
+    "products/create",
+    "products/update",
+    "products/updated",
+    "products/delete",
 }
 
 
 # ============ 数据结构 ============
 
+
 @dataclass
 class InboundMessage:
     """统一的入站消息结构（从任意渠道解析后产生）"""
-    channel: str                        # 渠道类型
-    channel_config_id: Optional[int]    # 渠道配置ID（DB里保存的）
-    kb_id: int                          # 目标知识库 ID
-    external_user_id: str               # 外部用户标识（Shopify customer_id / openid 等）
+
+    channel: str  # 渠道类型
+    channel_config_id: Optional[int]  # 渠道配置ID（DB里保存的）
+    kb_id: int  # 目标知识库 ID
+    external_user_id: str  # 外部用户标识（Shopify customer_id / openid 等）
     external_conversation_id: Optional[str]  # 外部会话ID（用于多轮）
-    query_text: str                     # 客户原始消息文本
-    raw_payload: Dict[str, Any]         # 原始请求体（调试用）
-    metadata: Dict[str, Any] = None     # 额外上下文
+    query_text: str  # 客户原始消息文本
+    raw_payload: Dict[str, Any]  # 原始请求体（调试用）
+    metadata: Dict[str, Any] = None  # 额外上下文
 
     def __post_init__(self):
         if self.metadata is None:
@@ -84,6 +89,7 @@ class InboundMessage:
 @dataclass
 class OutboundReply:
     """统一的回复结构 —— 各渠道 render 成自己的格式"""
+
     answer_text: str
     sources: List[Dict[str, Any]] = None
     agent_steps: List[Dict[str, Any]] = None
@@ -101,58 +107,17 @@ class OutboundReply:
 
 # ============ 主服务类 ============
 
+
 class IntegrationService:
     """外部渠道集成主服务"""
-
-    # 内置演示用的 secret（生产环境请配置在 settings 中）
-    DEFAULT_GENERIC_SECRET = "rag-demo-generic-secret-change-me"
 
     def __init__(self, db: Optional[AsyncSession] = None):
         self.db = db
 
-    # ---------- 1) 工具: 生成 Webhook Token ----------
-    @staticmethod
-    def generate_webhook_token(channel: str, kb_id: int, salt: Optional[str] = None) -> str:
-        """生成一个不可猜测的 webhook 访问令牌
-        格式: {channel}_{kb_id}_{hmac_signature}
-        注意: channel 可能包含下划线 (如 generic_http)，所以解析时从右侧拆分
-        """
-        salt = salt or settings.SECRET_KEY or IntegrationService.DEFAULT_GENERIC_SECRET
-        raw = f"{channel}|{kb_id}|{salt}|{int(time.time() / 86400)}"
-        sig = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-        return f"{channel}_{kb_id}_{sig}"
-
-    @staticmethod
-    def verify_webhook_token(token: str) -> Optional[tuple[str, int]]:
-        """校验 token，并返回 (channel, kb_id)；失败返回 None"""
-        try:
-            if not token or "_" not in token:
-                return None
-            sig_len = 24
-            if len(token) <= sig_len + 2:
-                return None
-            sig = token[-sig_len:]
-            rest = token[:-(sig_len + 1)]
-            parts = rest.rsplit("_", 1)
-            if len(parts) != 2:
-                return None
-            channel, kb_id_str = parts
-            if channel not in VALID_CHANNELS:
-                return None
-            kb_id = int(kb_id_str)
-            # 容灾: 允许多个 salt（含默认 salt）与 today/yesterday 两个 day-key（防止深夜跨天）
-            today = int(time.time() / 86400)
-            salts = [settings.SECRET_KEY, IntegrationService.DEFAULT_GENERIC_SECRET]
-            salts = [s for s in salts if s]
-            for salt in salts:
-                for day_key in (today, today - 1):
-                    raw = f"{channel}|{kb_id}|{salt}|{day_key}"
-                    candidate = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-                    if sig == candidate:
-                        return channel, kb_id
-            return None
-        except Exception:
-            return None
+    # ---------- 1) Webhook 令牌 ----------
+    # 令牌的生成和校验在 app.services.webhook_tokens: 随机生成、数据库里只存哈希、可以单独吊销。
+    # 以前这里的 generate_webhook_token / verify_webhook_token 是用 SECRET_KEY 和日期算签名,
+    # 而且校验时还接受一个写死在源码里的默认 salt, 等于任何人都能为任意知识库造出有效令牌。
 
     # ---------- 2) 通用 HTTP Webhook 入站解析 ----------
     def parse_generic_http(self, payload: Dict[str, Any], kb_id: int) -> Optional[InboundMessage]:
@@ -192,8 +157,9 @@ class IntegrationService:
         )
 
     # ---------- 3) Shopify Webhook 入站解析（Chat / App Proxy / 自定义） ----------
-    def parse_shopify_webhook(self, payload: Dict[str, Any], headers: Dict[str, str],
-                              kb_id: int) -> Optional[InboundMessage]:
+    def parse_shopify_webhook(
+        self, payload: Dict[str, Any], headers: Dict[str, str], kb_id: int
+    ) -> Optional[InboundMessage]:
         """解析 Shopify 发来的消息。
 
         Shopify 常见的消息来源(任选其一接入):
@@ -206,13 +172,7 @@ class IntegrationService:
         if not isinstance(payload, dict):
             return None
 
-        query = (
-            payload.get("query")
-            or payload.get("message")
-            or payload.get("text")
-            or payload.get("content")
-            or ""
-        )
+        query = payload.get("query") or payload.get("message") or payload.get("text") or payload.get("content") or ""
 
         # Shopify App Proxy 常见: customer 字段
         customer = payload.get("customer") or {}
@@ -232,8 +192,10 @@ class IntegrationService:
         # 这里只记录 log，不强制失败
         hmac_sig = headers.get("X-Shopify-Hmac-Sha256") or headers.get("x-shopify-hmac-sha256")
         if hmac_sig:
-            logger.info("[Integration] Shopify webhook 携带 HMAC=%s (若需严格校验请配置 SHOPIFY_WEBHOOK_SECRET)",
-                         hmac_sig[:8] + "...")
+            logger.info(
+                "[Integration] Shopify webhook 携带 HMAC=%s (若需严格校验请配置 SHOPIFY_WEBHOOK_SECRET)",
+                hmac_sig[:8] + "...",
+            )
 
         shop_domain = (
             headers.get("X-Shopify-Shop-Domain")
@@ -279,6 +241,7 @@ class IntegrationService:
         if not text:
             return ""
         import re as _re
+
         text = _re.sub(r"<[^>]+>", " ", str(text))
         text = _re.sub(r"&nbsp;|&amp;|&lt;|&gt;|&quot;", " ", text)
         return _re.sub(r"\s+", " ", text).strip()
@@ -308,16 +271,12 @@ class IntegrationService:
         if payload.get("email"):
             lines.append(f"邮箱: {cls._safe_text(payload.get('email'))}")
         if payload.get("created_at") or payload.get("processed_at"):
-            lines.append(
-                f"下单时间: {cls._safe_text(payload.get('created_at') or payload.get('processed_at'))}"
-            )
+            lines.append(f"下单时间: {cls._safe_text(payload.get('created_at') or payload.get('processed_at'))}")
 
         customer = payload.get("customer")
         if isinstance(customer, dict):
             customer_name = " ".join(
-                cls._safe_text(customer.get(k))
-                for k in ("first_name", "last_name")
-                if customer.get(k)
+                cls._safe_text(customer.get(k)) for k in ("first_name", "last_name") if customer.get(k)
             )
             if customer_name:
                 lines.append(f"客户: {customer_name}")
@@ -368,11 +327,13 @@ class IntegrationService:
                 if qty is not None:
                     seg += f" x {qty}"
                 meta = " / ".join(
-                    x for x in (
+                    x
+                    for x in (
                         f"SKU: {sku}" if sku else "",
                         f"变体: {variant}" if variant else "",
                         f"单价: {price}" if price else "",
-                    ) if x
+                    )
+                    if x
                 )
                 if meta:
                     seg += f" ({meta})"
@@ -401,9 +362,7 @@ class IntegrationService:
         if payload.get("status"):
             lines.append(f"状态: {cls._safe_text(payload.get('status'))}")
         if payload.get("created_at") or payload.get("published_at"):
-            lines.append(
-                f"时间: {cls._safe_text(payload.get('created_at') or payload.get('published_at'))}"
-            )
+            lines.append(f"时间: {cls._safe_text(payload.get('created_at') or payload.get('published_at'))}")
 
         body = cls._strip_html(payload.get("body_html"))
         if body:
@@ -421,11 +380,13 @@ class IntegrationService:
                 qty = v.get("inventory_quantity")
                 seg = vtitle
                 meta = " / ".join(
-                    x for x in (
+                    x
+                    for x in (
                         f"SKU: {sku}" if sku else "",
                         f"价格: {price}" if price else "",
                         f"库存: {qty}" if qty is not None else "",
-                    ) if x
+                    )
+                    if x
                 )
                 if meta:
                     seg += f" ({meta})"
@@ -444,15 +405,13 @@ class IntegrationService:
         return f"shopify_{kind}_{safe or 'unknown'}.txt"
 
     # ---------- 5) 回复格式适配 ----------
-    def render_reply_for_channel(self, channel: str, reply: OutboundReply,
-                                 compact: bool = False) -> Dict[str, Any]:
+    def render_reply_for_channel(self, channel: str, reply: OutboundReply, compact: bool = False) -> Dict[str, Any]:
         """把统一的 OutboundReply 渲染为不同渠道所需的响应格式"""
         if channel == CHANNEL_GENERIC:
             return self._render_generic(reply, compact)
-        elif channel == CHANNEL_SHOPIFY:
+        if channel == CHANNEL_SHOPIFY:
             return self._render_shopify(reply, compact)
-        else:
-            return self._render_generic(reply, compact)
+        return self._render_generic(reply, compact)
 
     @staticmethod
     def _render_generic(reply: OutboundReply, compact: bool = False) -> Dict[str, Any]:
@@ -482,6 +441,7 @@ class IntegrationService:
         answer_text = reply.answer_text or "(暂时无法回答您的问题，请稍后再试)"
         # 做最小化 HTML 转义
         import html as _html
+
         safe_text = _html.escape(answer_text).replace("\n", "<br>")
 
         sources_html = ""
@@ -495,7 +455,11 @@ class IntegrationService:
                 seen.add(name)
                 items.append(f"<li>{_html.escape(str(name))}</li>")
             if items:
-                sources_html = "<p style='font-size:12px;color:#666;margin-top:12px'><b>参考来源：</b></p><ul style='font-size:12px;color:#666'>" + "".join(items) + "</ul>"
+                sources_html = (
+                    "<p style='font-size:12px;color:#666;margin-top:12px'><b>参考来源：</b></p><ul style='font-size:12px;color:#666'>"
+                    + "".join(items)
+                    + "</ul>"
+                )
 
         html_out = f"<div class='rag-customer-service-reply'>{safe_text}{sources_html}</div>"
 

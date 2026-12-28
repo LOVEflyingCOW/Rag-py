@@ -1,32 +1,36 @@
 # ============================================================
 #  Golden Set 数据外置 (TD-2)
-#  原 golden_dataset.py 里的 GOLDEN_DOCUMENTS / GOLDEN_QUERIES +
-#  MockEmbedding/RAGPipeline 配置参数全部搬到这里。
-#  golden_dataset.py 现在只是一个 loader（通用内核 🟦），
-#  新项目接入只要替换本 YAML 即可，不用动 Python 代码。
+#  Golden Set 的文档 / 查询 / 期望 + 测试参数都在这一个文件里。
+#  golden_dataset.py 只是 loader（通用内核 🟦），新项目接入只要替换本 YAML，
+#  不用动 Python 代码。
+#
+#  被测链路 (M4 重写后): 文档经真实入库链路写进数据库的 chunks 表
+#  (分块 + hash 向量)，检索是 RetrievalService 的混合检索
+#  (向量 + BM25，RRF 融合)，回答是 RAGPipeline + Mock LLM。
 # ============================================================
 #
 # content 为什么用单行双引号字符串:
-#   原 Python 用隐式字符串拼接（相邻字面量自动连接，无分隔符）:
-#       "abc。" "def"  →  "abc。def"
 #   YAML 的 `>-` / `>` 折叠标量会把换行替换成空格:
 #       >-
 #         abc。
 #         def   →  "abc。 def"   ← 多了空格!
-#   空格会让 MockEmbeddingProvider 的 ngram 结果变化 → 向量不同 →
-#   snapshot 失配 + top-k 召回可能受影响。
-#   所以 content 必须单行写，保证和原 Python 字面量逐字符一致。
+#   入库时按空行切段落，段落短于 chunk_size 就整段成一个 chunk。
+#   单行、没有空行 → 每篇文档恰好 1 个 chunk，chunk 正文和这里的 content 逐字相同。
+#   一旦多出空格或换行: 分块结果、BM25 分词（中文按相邻双字，空格会切断）、
+#   hash 的字符 3-gram 都会变 → snapshot 失配，top-k 召回也可能受影响。
+#   所以 content 必须单行写，逐字符固定。
 #   （YAML 双引号字符串支持任意长行，可读性略差但正确性优先）
 # ------------------------------------------------------------
 
 # ------------------------------------------------------------
 #  Golden Set 文档（6 篇，主题互斥，关键词明确）
 #  设计原则:
-#    1. 确定性优先: 每篇文档是一段独立、关键词明确的纯文本；
-#       MockEmbeddingProvider(dim=384, seed=42) 用 hash+ngram 累加，
-#       「query 和对应 doc 共享 ngram」→ top-1 必然命中。
-#    2. 主题互斥: 6 篇文档覆盖 6 个不相关主题，避免向量空间重叠误命中。
-#    3. 中英混合: 6 篇里 5 中文 + 1 英文，验证 Mock Embedding 的中英文兼容。
+#    1. 确定性优先: 每篇文档是一段独立、关键词明确的纯文本，短于 chunk_size 且没有空行，
+#       入库后恰好 1 个 chunk。查询里的关键词在对应文档里原样出现，BM25 这一路
+#       （中文按相邻双字）能把它排到前面；向量这一路（hash 字符 3-gram 哈希）
+#       只认字面重合，没有任何语义。
+#    2. 主题互斥: 6 篇文档覆盖 6 个不相关主题，避免混合检索（RRF 融合）时互相抢位。
+#    3. 中英混合: 6 篇里 5 中文 + 1 英文，验证分词和向量对中英文都能工作。
 # ------------------------------------------------------------
 documents:
   - filename: rag_intro.txt
@@ -49,9 +53,23 @@ documents:
 
 
 # ------------------------------------------------------------
-#  Golden Set 查询（8 条：6 直接命中 + 2 模糊）
-#  - 有 expected_top_filename 的：top-k 必须包含该文档（召回断言）
-#  - expected_top_filename 为 null 的：仅做 snapshot 稳定性回归，不强制 top-1
+#  Golden Set 查询（8 条：6 直接命中 + 1 语义变体 + 1 模糊）
+#  每条查询的字段:
+#    query                   查询文本；同时是 snapshot（golden_rag_snapshot.json）里的 key
+#    description             用例说明
+#    expected_top_filename   期望出现在 top-k 里的文档（字符串或列表）。
+#                            null = 不断言召回，只进 snapshot 做稳定性回归
+#    expected_order          （可选）期望这些文档在 top-k 里按这个先后出现；不写就只要求「都出现」
+#    requires_real_embedding （可选，默认 false）true = 开发用的 hash 向量满足不了这条查询的期望。
+#                            测试把它报告成 xfail(strict=True)；换上真实 embedding 模型后会变成
+#                            XPASS → 失败，提醒把标记去掉。只能标在确实满足不了的查询上。
+#
+#  现状（M4 重写后按应用默认相关性规则实测: 余弦 >= RAG_MIN_SCORE(0.35) 或 词面覆盖率 >=
+#  RAG_KEYWORD_MIN_COVERAGE(0.5)。hash 的余弦最高只有 0.196，片段全靠词面覆盖率留下来）:
+#    - 7 条有期望的查询里 6 条满足（期望文档的覆盖率 0.50~0.90）;
+#    - 「如何优化FastAPI的响应速度」是语义改写，覆盖率 0.30，期望文档被过滤 → 标了 requires_real_embedding;
+#    - 模糊查询没有期望: 知识库里没有相关内容，默认规则下检索不到、RAGPipeline 拒答 —— 这是正确行为，
+#      结果只进 snapshot。
 # ------------------------------------------------------------
 queries:
   - query: 什么是RAG系统
@@ -66,9 +84,15 @@ queries:
     expected_top_filename: vector_db.txt
     description: 中文直接命中-向量数据库
 
+  # 语义改写: fastapi_perf.txt 讲的是「性能优化」，通篇没有「响应速度」。
+  # 应用默认相关性规则下（余弦 >= RAG_MIN_SCORE=0.35 或 词面覆盖率 >= RAG_KEYWORD_MIN_COVERAGE=0.5），
+  # 这条查询对 fastapi_perf.txt 的余弦只有 0.088、词面覆盖率 0.30，期望文档被过滤掉，检索结果为空
+  # → 测试把它报告成 xfail(strict=True)。换上真实的 embedding 模型后若能满足，
+  # strict 会报 XPASS → 失败，提醒把这个标记去掉。
   - query: 如何优化FastAPI的响应速度
     expected_top_filename: fastapi_perf.txt
     description: 中文直接命中-FastAPI性能
+    requires_real_embedding: true
 
   - query: Redis缓存穿透怎么解决
     expected_top_filename: redis_cache.txt
@@ -89,19 +113,34 @@ queries:
 
 
 # ------------------------------------------------------------
-#  Snapshot / Mock / RAG 配置（必须固定，改动会让 snapshot 失效）
-#  这些参数原本是 golden_dataset.py 里的 Python 常量，现在外置到 YAML，
-#  让「数据 + 测试参数」一起随项目走，新项目改 YAML 即可，不用改代码。
+#  Snapshot / 检索配置
+#  这里的参数由测试显式传给入库和检索代码（或用 monkeypatch 钉死），不读 .env ——
+#  换台机器、换一套环境变量，结果都一样。改动它们会让 snapshot 失效。
+#  相关性下限是例外: 故意不在这里配，见下面 rag_top_k 处的说明。
 # ------------------------------------------------------------
 config:
   # snapshot 文件名（相对于 backend/tests/snapshots/）
   snapshot_file_name: golden_rag_snapshot.json
 
-  # MockEmbedding 参数（必须固定）
-  mock_embedding_dim: 384
-  mock_embedding_seed: 42
+  # 入库和检索共用的 embedding provider（app.processors.embedding.get_embedding_service()
+  # 在 EMBEDDING_API_URL 为空时给的就是它）。测试会核对 provider 名和维度，对不上直接失败:
+  # 换了 embedding 的 snapshot 不能和这份基线比。
+  embedding_provider: hash
+  embedding_dim: 384
 
-  # RAGPipeline 参数（必须固定）
-  # min_score 关键：设为 0，让所有检索结果都进入 LLM（snapshot 才稳定）
+  # 写进 golden 知识库的分块参数（chunk_size / chunk_overlap 是知识库上的列; chunking_strategy 是全局配置，
+  # 测试用 monkeypatch 钉死）
+  chunk_size: 500
+  chunk_overlap: 50
+  chunking_strategy: paragraph
+
+  # 检索条数（显式传给 RetrievalService.search 和 RAGPipeline.answer; 数据集的 top-k 期望都是相对它定义的）
   rag_top_k: 3
-  rag_min_score: 0.0
+  # 相关性规则故意不配、也不钉死: 测试传 min_score=None，走应用自己的默认值
+  # （余弦下限 settings.RAG_MIN_SCORE，关键词覆盖率下限 settings.RAG_KEYWORD_MIN_COVERAGE）——
+  # snapshot 守的是用户实际拿到的检索结果，阈值或规则一变 snapshot 就不匹配。
+  # 实际生效的两个值会记进 snapshot 的 meta.retrieval。
+  # （重写时 backend/.env 的 RAG_MIN_SCORE=0.35 和代码默认值一样，RAG_KEYWORD_MIN_COVERAGE 默认 0.5。）
+
+  # 上下文长度上限（钉死 RAG_MAX_CONTEXT_CHARS，RAGPipeline.answer 内部会读）
+  rag_max_context_chars: 3000

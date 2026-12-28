@@ -2,24 +2,23 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import (
-    get_db_dep,
-    get_current_user,
-    get_current_user_optional,
     CurrentUser,
+    get_db_dep,
+    optional_permission,
     require_permission,
 )
+from app.models.response import ApiResponse
 from app.models.schemas import (
     KnowledgeBaseCreate,
-    KnowledgeBaseUpdate,
     KnowledgeBaseInfo,
     KnowledgeBaseListResponse,
+    KnowledgeBaseUpdate,
 )
 from app.services.kb_service import KnowledgeBaseService
-from app.models.response import ApiResponse
 
 
 router = APIRouter(prefix="/knowledge-bases", tags=["知识库"])
@@ -42,7 +41,7 @@ async def list_kbs(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页条数"),
     keyword: Optional[str] = Query(None, description="搜索关键词"),
-    current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    current_user: Optional[CurrentUser] = Depends(optional_permission("kb", "read")),
     db: AsyncSession = Depends(get_db_dep),
 ):
     """获取知识库列表
@@ -66,7 +65,7 @@ async def list_kbs(
 @router.get("/{kb_id}", response_model=ApiResponse[KnowledgeBaseInfo])
 async def get_kb(
     kb_id: int,
-    current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
+    current_user: Optional[CurrentUser] = Depends(optional_permission("kb", "read")),
     db: AsyncSession = Depends(get_db_dep),
 ):
     """获取单个知识库详情"""

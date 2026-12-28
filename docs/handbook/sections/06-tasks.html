@@ -1,0 +1,38 @@
+<section class="chapter">
+  <h2>第 7 章 数据与后台任务: 迁移、队列、降级</h2>
+
+  <h3>7.1 数据库迁移: 表结构只能通过迁移改</h3>
+  <p>表结构由 Alembic 管理 (<code>backend/alembic/versions/</code>), <code>python -m app.migrate</code> 是它的包装 (PowerShell 里 <code>alembic upgrade head</code> 也行)。
+  应用启动时<b>不</b>自动改表, 只检查: 没迁移到最新时照样启动, 但 <code>/health/readiness</code> 的 <code>schema</code> 项不是 ok (503) —— 把它配成就绪探针, 没迁移完的实例就接不到流量。
+  SQLite 是例外: 开发模式下表在启动时按模型自动创建 / 补列。</p>
+  <div class="pit"><b>D10: 全新的 PostgreSQL 上建表早于创建 pgvector 扩展。</b>第一张带 <code>vector</code> 列的表建不出来, 服务却启动了, 结果一个表都没有。
+  修法: 迁移脚本里先 <code>CREATE EXTENSION IF NOT EXISTS vector</code>; CI 里在空库上 <code>alembic upgrade head</code> 再 <code>alembic check</code>,
+  模型和迁移不一致直接失败。</div>
+  <div class="pit"><b>向量列的维度写在迁移里。</b><code>vector(384)</code> 是列类型的一部分, 换了维度的模型必须先改列 (<code>cli reindex --dim N</code>), 否则写入全部失败。
+  就绪检查会直接写明「列是 384 维, 配置是 1024」, 实例接不到流量; <code>alembic check</code> 也能发现模型和列的不一致。</div>
+
+  <h3>7.2 Celery: 三条队列, 一个都不能漏</h3>
+  {{code:backend/app/core/celery_app.py|start=task_routes={|end=task_default_queue=|title=任务路由: 文档、审计、默认}}
+  <div class="pit"><b>worker 不带 <code>-Q</code> 启动时只消费默认队列。</b>审计和大文档任务被路由到 <code>audit</code> / <code>document</code> 队列, 却没有任何 worker 在消费它们 ——
+  任务静静地留在队列里, 没有报错。修法: 声明 <code>task_queues</code>, 不带 <code>-Q</code> 启动的 worker 会消费全部队列; 就绪检查新增 <code>queues_uncovered</code> 状态
+  (有 worker 但没覆盖全部队列), 指标里有各队列的积压数。</div>
+  <p>投递还是就地执行, 由 <code>core/task_dispatch.py</code> 决定: broker 连不上、熔断打开 (投递失败后 <code>CELERY_CIRCUIT_OPEN_SECONDS</code> 内不再重试)、
+  或者没有在线 worker —— 这三种情况下文档在请求里处理、审计直接写库。尤其重要的是第三种:</p>
+  <div class="pit"><b>broker 在线但没有 worker 时, 审计任务永久留在队列里。</b>原来的判断只看「broker 通不通」。现在要先确认有 worker 在消费对应队列才投递。</div>
+
+  <h3>7.3 降级: 没有 Redis 也能跑</h3>
+  <p>Redis 存四样东西: 限流窗口、令牌黑名单、幂等键、缓存, 外加 Celery 的 broker。它不可用时全部退到进程内状态 —— 单进程开发毫无感知,
+  但要明白代价: <b>限流窗口和令牌黑名单变成每个进程各一份</b>, 多副本部署必须配 Redis, 否则退出登录的令牌在别的进程里仍然有效。</p>
+  <div class="pit"><b>asyncpg 的连接绑在事件循环上。</b>测试里同一个进程会起多个事件循环 (pytest-asyncio 的 function 级循环、线程里 <code>asyncio.run</code>、CLI 的 <code>asyncio.run</code>),
+  池里的连接是在旧循环上建的, 换个循环再用就报错。修法: 测试环境的 asyncpg 引擎用 <code>NullPool</code> (不缓存连接); CLI 命令结束前 <code>dispose()</code> 把连接还掉。</div>
+
+  <h3>7.4 定时任务</h3>
+  <ul>
+    <li>每 10 分钟: 把卡在 <code>processing</code> 超过 <code>DOCUMENT_STUCK_SECONDS</code> 的文档重新入队 (beat)。</li>
+    <li>每天 03:00: 清理 90 天前的审计日志。</li>
+  </ul>
+  <p>卡住的文档是怎么来的? 进程在处理文档的中途被杀。重启后状态永远是 <code>processing</code>, 用户看到的是「一直在处理」。定时任务 + <code>cli requeue-stuck</code> 兜底。</p>
+
+  <div class="try">关掉 Redis 再启动服务 (<code>REDIS_URL</code> 指向一个不存在的端口): 启动日志会说「Redis unavailable, falling back to in-memory mode」,
+  登录、问答照常可用; <code>/health/readiness</code> 返回 503 并指明是 <code>redis</code> 这一项 —— 这就是「可用但不就绪」的设计: 老实例继续服务, 新实例不接流量。</div>
+</section>

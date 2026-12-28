@@ -1,0 +1,66 @@
+<section class="chapter">
+  <h2>第 14 章 动手练习、命令速查与术语表</h2>
+
+  <h3>14.1 十个练习 (从易到难, 每个都能在仓库里验证)</h3>
+  <table>
+    <tr><th>#</th><th>练习</th><th>会用到</th><th>怎么验证</th></tr>
+    <tr><td>1</td><td>给评估集加 3 条查询 (一条关键词、一条换种说法、一条没有答案), 用现有文档</td><td><code>backend/evaluation/retrieval_eval.yaml</code></td><td><code>python -m app.cli eval</code>: 新查询的结果符合预期; 必要时更新 thresholds</td></tr>
+    <tr><td>2</td><td>把 <code>CHUNKING_STRATEGY</code> 改成 <code>markdown</code>, 上传一篇有二级标题的 Markdown, 看每个 chunk 的 <code>metadata.heading</code></td><td><code>GET …/documents/{id}/chunks</code></td><td>块的边界和标题一致</td></tr>
+    <tr><td>3</td><td>把 <code>RAG_KEYWORD_MIN_COVERAGE</code> 调到 0.3 和 0.7, 各跑一次评估, 对比 keyword 和 paraphrase 两组的召回</td><td><code>cli eval</code></td><td>能解释数字为什么这样变</td></tr>
+    <tr><td>4</td><td>写一条 unit 测试: <code>rrf_fuse</code> 三路输入时的顺序</td><td><code>tests/integration/test_hybrid_retrieval.py::TestRRFFuse</code></td><td><code>python -m pytest tests/integration/test_hybrid_retrieval.py -k RRF --no-cov</code></td></tr>
+    <tr><td>5</td><td>给 <code>Citation</code> 加一个 <code>score</code> 字段 (片段的余弦), 让接口的 <code>citations</code> 带上它</td><td><code>chat_service.py</code>、<code>chat_schemas.py</code>、<code>chat.py</code></td><td><code>tests/api/test_chat_api.py</code> + 新断言</td></tr>
+    <tr><td>6</td><td>用 <code>local_model</code> 跑一遍评估, 记下 recall@5; 再开 <code>RAG_RERANK_ENABLED=true</code> 对比 (需要重排模型)</td><td><code>cli eval</code></td><td>两组数字 + 你的解释</td></tr>
+    <tr><td>7</td><td>写一个 fixture: 返回一个预先上传了 3 篇文档的知识库, 供其它测试复用</td><td>fixture 插件 / 模块级 fixture</td><td>两条用它的测试, 顺序打乱也通过</td></tr>
+    <tr><td>8</td><td>给 <code>validate_for_runtime</code> 加一条规则 (比如 <code>RAG_TOP_K</code> 不能超过 50), 先写失败的测试</td><td><code>core/config.py</code>、<code>tests/integration/test_startup_validation.py</code></td><td>测试先红后绿</td></tr>
+    <tr><td>9</td><td>在 PostgreSQL 上复现一次 PendingRollbackError: 把 <code>_mark_failed</code> 改回用 <code>doc.id</code> 记日志, 跑对应测试</td><td>compose 起的 PG、<code>TestFailuresLandOnTheDocument</code></td><td>能看到异常怎样盖掉真正的原因, 再改回去</td></tr>
+    <tr><td>10</td><td>写一篇新的 ADR: 「查询改写要不要做」, 按背景 → 决策 → 备选 → 影响的结构</td><td><code>docs/adr/</code></td><td>别人读完能复述你的取舍</td></tr>
+  </table>
+
+  <h3>14.2 命令速查</h3>
+  <table>
+    <tr><th>要做什么</th><th>命令</th></tr>
+    <tr><td>一键启动 (Windows)</td><td><code>start.bat</code> (<code>--check</code> 只自检, <code>--port 9000</code> 换端口)</td></tr>
+    <tr><td>启动 (任意平台)</td><td><code>python backend/start.py</code></td></tr>
+    <tr><td>迁移 / 看状态</td><td><code>cd backend &amp;&amp; python -m app.migrate</code> / <code>--status</code></td></tr>
+    <tr><td>检索质量评估</td><td><code>python -m app.cli eval [--provider local_model] [--json out.json]</code></td></tr>
+    <tr><td>运维状态</td><td><code>python -m app.cli status</code></td></tr>
+    <tr><td>全量测试</td><td><code>cd backend &amp;&amp; python -m pytest</code> (单文件加 <code>--no-cov</code>)</td></tr>
+    <tr><td>真实模型的门禁</td><td><code>RAG_EVAL_PROVIDERS=local_model HF_HUB_OFFLINE=1 python -m pytest tests/evaluation</code></td></tr>
+    <tr><td>PostgreSQL + Redis 上跑测试</td><td>设 <code>DATABASE_URL</code> / <code>DATABASE_SYNC_URL</code> / <code>TEST_REDIS_URL</code> 后 <code>python -m pytest</code> (CI_PLAYBOOK 第 3 节)</td></tr>
+    <tr><td>lint / 格式 / 类型</td><td><code>ruff check backend test-platform --config pyproject.toml</code> · <code>ruff format --check …</code> · <code>python backend/scripts/typecheck.py</code></td></tr>
+    <tr><td>提交钩子</td><td><code>git config core.hooksPath .githooks</code></td></tr>
+    <tr><td>重建快照</td><td><code>python -m pytest tests/golden --update-golden-snapshots</code></td></tr>
+    <tr><td>起依赖 / 整套</td><td><code>docker compose up -d postgres redis</code> / <code>docker compose --profile full up -d --build</code></td></tr>
+    <tr><td>压测</td><td><code>cd test-platform/load &amp;&amp; ./run_load.sh rag 50 5 30s</code> (被测服务关限流)</td></tr>
+    <tr><td>部署后验收</td><td><code>python test-platform/scripts/verify_runtime.py --base-url http://127.0.0.1:8000 --db &lt;服务端的库&gt;</code></td></tr>
+  </table>
+
+  <h3>14.3 术语表</h3>
+  <table>
+    <tr><th>术语</th><th>一句话解释</th><th>在项目里</th></tr>
+    <tr><td>RAG</td><td>检索增强生成: 先检索出资料, 再让大模型基于资料回答</td><td>整个项目</td></tr>
+    <tr><td>chunk (片段)</td><td>文档切出来的一小块, 检索和引用的单位</td><td><code>chunks</code> 表</td></tr>
+    <tr><td>embedding</td><td>文本 → 固定长度向量的函数; 语义相近的向量更接近</td><td><code>processors/embedding/</code></td></tr>
+    <tr><td>余弦相似度</td><td>两个向量夹角的余弦, 1 表示方向相同</td><td><code>vector_score</code></td></tr>
+    <tr><td>BM25</td><td>经典的关键词检索打分: 词频高、罕见的词更重要</td><td><code>BM25Index</code></td></tr>
+    <tr><td>RRF</td><td>按名次融合多路检索结果的方法</td><td><code>rrf_fuse</code></td></tr>
+    <tr><td>召回 (recall@k)</td><td>正确答案出现在前 k 个结果里的比例</td><td><code>cli eval</code></td></tr>
+    <tr><td>MRR / nDCG</td><td>衡量排序质量的指标: 前者看平均名次, 后者给靠前的位置更高权重</td><td><code>evaluation_service.py</code></td></tr>
+    <tr><td>拒答</td><td>没有足够相关的片段时不回答, 而不是编</td><td><code>REJECT_TEXT</code>, <code>refused</code></td></tr>
+    <tr><td>幻觉</td><td>模型一本正经地说没有依据的话</td><td>三层抑制 (第 5 章)</td></tr>
+    <tr><td>提示注入</td><td>把指令藏在数据里, 诱导模型执行</td><td>定界符 + 提示词规则</td></tr>
+    <tr><td>pgvector</td><td>PostgreSQL 的向量扩展, 存向量并做相似度检索</td><td><code>vector(384)</code> 列 + HNSW</td></tr>
+    <tr><td>Alembic</td><td>数据库迁移工具: 表结构的变更像代码一样版本化</td><td><code>alembic/versions/</code></td></tr>
+    <tr><td>Celery / beat</td><td>后台任务队列 / 定时调度器</td><td><code>tasks/</code>, <code>celery_app.py</code></td></tr>
+    <tr><td>JWT</td><td>自包含的登录令牌 (访问令牌 + 刷新令牌)</td><td><code>core/security.py</code></td></tr>
+    <tr><td>RBAC</td><td>基于角色的访问控制: 用户 → 角色 → 权限</td><td><code>reference_data.py</code>, <code>dependencies.py</code></td></tr>
+    <tr><td>幂等</td><td>同一个请求重复提交, 效果和提交一次一样</td><td><code>Idempotency-Key</code> 中间件</td></tr>
+    <tr><td>fixture</td><td>pytest 里为测试准备 (和清理) 环境的函数</td><td><code>conftest_plugins/</code></td></tr>
+    <tr><td>monkeypatch</td><td>pytest 的工具: 临时把一个对象 / 函数 / 配置替换掉, 测试结束自动恢复</td><td>几乎所有替身都靠它</td></tr>
+    <tr><td>门禁 (gate)</td><td>不满足就阻断合并 / 发布的自动检查</td><td>ruff、mypy 基线、评估阈值、覆盖率</td></tr>
+    <tr><td>ADR</td><td>架构决策记录: 背景、决策、备选、影响</td><td><code>docs/adr/</code></td></tr>
+  </table>
+
+  <div class="note">手册里的源码由 <code>docs/handbook/build.py</code> 在构建时从仓库里抽取; 代码改了之后重新运行
+  <code>python docs/handbook/build.py</code> 就能得到最新的版本。</div>
+</section>

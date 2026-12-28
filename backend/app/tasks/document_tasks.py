@@ -1,20 +1,20 @@
-"""文档向量化 Celery 任务 — 异步处理文档上传
+"""文档处理 Celery 任务 — 大文件异步入库
 
 设计:
-1. API 接收文件上传, 保存到磁盘, 创建 Document 记录 (status="processing")
-2. API 调用 process_document.delay(doc_id) — 非阻塞返回
-3. Celery Worker 执行: 提取文本 → 分块 → 向量化 → 写入 FAISS → 更新 DB
-4. 处理完成: Document.status = "processed"
-5. 处理失败: Document.status = "error", 错误信息存入 content_text
+1. API 接收上传: 存盘, 建一条 Document (status="processing")
+2. 大文件投递 process_document 任务 (小文件在请求里直接处理)
+3. Worker 执行 app.services.ingestion.process_document —— 和接口里当场处理是同一份逻辑:
+   提取文本 → 分块 → 向量化 → 写入 chunks (连同向量) → 更新 Document 状态
+4. 处理完成: Document.status = "processed" / "skipped"
+   处理失败: Document.status = "failed", 原因写在 Document.error_message
 
-任务使用同步 DB Session (Celery 是同步进程, 避免事件循环冲突).
+幂等: 任务用的是 acks_late (worker 中途挂掉, 任务会被重新投递), 所以 process_document
+重复执行必须是安全的 —— 它会先删掉这篇文档旧的 chunk 再写入新的。
+
+任务使用同步 DB Session (Celery 是同步进程, 不碰事件循环)。
 """
 
 from __future__ import annotations
-
-import os
-from pathlib import Path
-from typing import Optional
 
 from app.core.celery_app import celery_app
 from app.core.config import settings
@@ -32,196 +32,91 @@ from app.core.logging import logger
 def process_document(
     self,
     doc_id: int,
-    kb_id: int,
-    file_path: str,
-    filename: str,
-    chunk_size: int = 500,
-    chunk_overlap: int = 50,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> dict:
-    """异步处理文档: 提取文本 → 分块 → 向量化 → 建立 FAISS 索引
+    """异步处理一篇文档: 提取文本 → 分块 → 向量化 → 写入 chunks
 
     Args:
         doc_id: Document 记录 ID
-        kb_id: 知识库 ID
-        file_path: 文件在磁盘上的路径
-        filename: 原始文件名
-        chunk_size: 分块大小
-        chunk_overlap: 分块重叠
+        chunk_size: 分块大小; 不传用知识库的配置
+        chunk_overlap: 分块重叠; 不传用知识库的配置
 
     Returns:
-        dict: {"success": bool, "doc_id": int, "total_chunks": int, "error": str}
+        dict: {"success": bool, "doc_id": int, "status": str, "total_chunks": int, "error": str | None}
     """
-    try:
-        from app.models.database import SessionLocal
-        from app.models.entities.document import Document, DocumentChunk as Chunk
-        from app.models.entities.knowledge_base import KnowledgeBase
-        from app.processors import (
-            DocumentProcessor,
-            EmbeddingService,
-            VectorStoreManager,
-        )
-        from sqlalchemy import select
+    from app.models.database import SessionLocal
+    from app.models.entities.document import Document
+    from app.services.ingestion import process_document as run_ingestion
 
-        logger.info("CELERY_PROCESS_DOC doc_id=%d kb_id=%d file=%s", doc_id, kb_id, filename)
+    with SessionLocal() as db:
+        doc = db.get(Document, doc_id)
+        if doc is None:
+            logger.error("CELERY_PROCESS_DOC doc_id=%d not found", doc_id)
+            return {
+                "success": False,
+                "doc_id": doc_id,
+                "status": "missing",
+                "total_chunks": 0,
+                "error": "Document not found",
+            }
 
-        db = SessionLocal()
-        try:
-            # 1. 读取 Document 和 KnowledgeBase
-            doc = db.execute(
-                select(Document).where(Document.id == doc_id)
-            ).scalars().first()
-
-            if doc is None:
-                logger.error("Document %d not found", doc_id)
-                return {"success": False, "doc_id": doc_id, "error": "Document not found"}
-
-            kb = db.execute(
-                select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-            ).scalars().first()
-
-            if kb is None:
-                doc.status = "error"
-                doc.content_text = "Knowledge base not found"
-                db.commit()
-                return {"success": False, "doc_id": doc_id, "error": "KB not found"}
-
-            # 2. 初始化处理器
-            processor = DocumentProcessor(
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-            )
-            embedding = EmbeddingService.from_settings(settings)
-            vector_manager = VectorStoreManager(
-                base_dir=settings.VECTOR_STORE_DIR,
-                default_dim=embedding.dim,
-            )
-
-            # 3. 提取文本
-            file_type = processor.detect_file_type(file_path)
-            text = processor.extract_text(file_path, file_type)
-
-            if not text or len(text.strip()) < 10:
-                doc.status = "skipped"
-                doc.total_chunks = 0
-                db.commit()
-                logger.info("CELERY_DOC_SKIPPED doc_id=%d (empty text)", doc_id)
-                return {"success": True, "doc_id": doc_id, "total_chunks": 0, "error": None}
-
-            doc.content_text = text[:500000]  # 限制大小
-
-            # 4. 智能分块
-            chunks_data = processor.split_chunks(
-                text,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-            )
-
-            if not chunks_data:
-                doc.status = "processed"
-                doc.total_chunks = 0
-                db.commit()
-                return {"success": True, "doc_id": doc_id, "total_chunks": 0, "error": None}
-
-            # 5. 向量化
-            chunk_texts = [c["content"] for c in chunks_data]
-            vectors = embedding.encode(chunk_texts)
-
-            # 6. 写入 Chunk 表
-            store = vector_manager.get_store(kb_id, dim=embedding.dim)
-            metadata_list = []
-            chunk_objs = []
-
-            for i, (chunk_info, vec) in enumerate(zip(chunks_data, vectors)):
-                chunk_obj = Chunk(
-                    document_id=doc.id,
-                    knowledge_base_id=kb_id,
-                    content=chunk_info["content"],
-                    chunk_index=chunk_info["index"],
-                    vector_index=-1,
-                    metadata_="",
-                )
-                db.add(chunk_obj)
-                chunk_objs.append(chunk_obj)
-
-                metadata_list.append({
-                    "chunk_id_placeholder": i,
-                    "document_id": doc.id,
-                    "knowledge_base_id": kb_id,
-                    "document_filename": filename,
-                    "content": chunk_info["content"],
-                })
-
-            db.flush()  # 让 chunk_objs 获得真实的 id
-
-            # 更新 metadata 中的 chunk_id
-            for i, chunk_obj in enumerate(chunk_objs):
-                metadata_list[i]["chunk_id"] = chunk_obj.id
-
-            # 7. 添加到向量索引
-            vector_indices = store.add(vectors, metadata_list)
-
-            # 更新 Chunk 的 vector_index
-            for chunk_obj, v_idx in zip(chunk_objs, vector_indices):
-                chunk_obj.vector_index = v_idx
-
-            # 保存向量索引到磁盘
-            vector_manager.save(kb_id)
-
-            # 8. 更新 Document 状态
-            doc.status = "processed"
-            doc.total_chunks = len(chunk_objs)
-
-            # 更新知识库统计
-            kb.total_documents = (kb.total_documents or 0) + 1
-            kb.total_chunks = (kb.total_chunks or 0) + len(chunk_objs)
-
-            db.commit()
-
-            logger.info(
-                "CELERY_DOC_PROCESSED doc_id=%d chunks=%d kb_id=%d",
-                doc_id, len(chunk_objs), kb_id,
-            )
-
+        # 任务被重复投递时 (acks_late / 对账重排), 已经处理完的文档不用再做一遍
+        if doc.status in ("processed", "skipped"):
             return {
                 "success": True,
                 "doc_id": doc_id,
-                "total_chunks": len(chunk_objs),
+                "status": doc.status,
+                "total_chunks": doc.total_chunks,
                 "error": None,
             }
 
-        finally:
-            db.close()
+        logger.info("CELERY_PROCESS_DOC doc_id=%d kb_id=%d file=%s", doc_id, doc.knowledge_base_id, doc.filename)
+        result = run_ingestion(db, doc_id, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
-    except Exception as e:
-        logger.error("CELERY_DOC_ERROR doc_id=%d error=%s", doc_id, str(e))
-
-        # 标记文档为错误状态
-        try:
-            from app.models.database import SessionLocal
-            from app.models.entities.document import Document
-            from sqlalchemy import select
-
-            db = SessionLocal()
-            try:
-                doc = db.execute(
-                    select(Document).where(Document.id == doc_id)
-                ).scalars().first()
-                if doc:
-                    doc.status = "error"
-                    doc.content_text = str(e)[:2000]
-                    db.commit()
-            finally:
-                db.close()
-        except Exception:
-            pass
-
-        # 重试 (不是所有错误都值得重试)
-        if self.request.retries < self.max_retries:
-            raise self.retry(exc=e, countdown=30 * (2 ** self.request.retries))
-
+    if result.ok:
+        logger.info("CELERY_DOC_PROCESSED doc_id=%d status=%s chunks=%d", doc_id, result.status, result.total_chunks)
         return {
-            "success": False,
+            "success": True,
             "doc_id": doc_id,
-            "total_chunks": 0,
-            "error": str(e),
+            "status": result.status,
+            "total_chunks": result.total_chunks,
+            "error": None,
         }
+
+    logger.warning("CELERY_DOC_ERROR doc_id=%d error=%s", doc_id, result.error)
+    if result.retryable and self.request.retries < self.max_retries:
+        # 瞬时故障 (数据库、远程 embedding API 等): 退避后重试
+        raise self.retry(countdown=30 * (2**self.request.retries))
+    return {"success": False, "doc_id": doc_id, "status": result.status, "total_chunks": 0, "error": result.error}
+
+
+@celery_app.task(
+    bind=True,
+    name="app.tasks.document_tasks.requeue_stuck_documents",
+    queue="document",
+)
+def requeue_stuck_documents(self) -> dict:
+    """对账: 处理中断、一直停在 processing 的文档重新处理一遍 (由 Celery Beat 定时触发)
+
+    worker 在处理途中崩溃、或者 broker 丢消息, 都会留下这种文档。
+    """
+    from app.models.database import SessionLocal
+    from app.services.ingestion import find_stuck_documents
+    from app.services.ingestion import process_document as run_ingestion
+
+    with SessionLocal() as db:
+        stuck = find_stuck_documents(db)
+        stuck_ids = [doc.id for doc in stuck]
+
+    for doc_id in stuck_ids:
+        # 这个任务本身就在 worker 里跑: 直接着处理, 不再绕一圈 broker
+        with SessionLocal() as db:
+            result = run_ingestion(db, doc_id)
+        logger.info("stuck document %d reprocessed: status=%s", doc_id, result.status)
+
+    logger.info("requeued %d stuck document(s) (threshold %ss)", len(stuck_ids), settings.DOCUMENT_STUCK_SECONDS)
+    return {"success": True, "count": len(stuck_ids), "doc_ids": stuck_ids}
+
+
+__all__ = ["process_document", "requeue_stuck_documents"]

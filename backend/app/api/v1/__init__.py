@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.api.v1 import auth, knowledge_base, document, chat, agent, embedding, retrieval, conversation, integration, oauth
+from app.api.v1 import (
+    agent,
+    auth,
+    chat,
+    conversation,
+    document,
+    embedding,
+    integration,
+    knowledge_base,
+    oauth,
+    retrieval,
+)
+
 
 api_router = APIRouter(prefix="/v1")
 

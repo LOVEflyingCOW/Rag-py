@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional, List
+from typing import List, Optional
 
 # Pydantic v1/v2 兼容
 from pydantic import BaseModel, Field
+
 from app.models.schemas._compat import ORMBaseModel
 
 
 class KnowledgeBaseCreate(BaseModel):
     """创建知识库请求"""
+
     name: str = Field(..., min_length=1, max_length=200, description="知识库名称")
     description: Optional[str] = Field(None, description="知识库描述")
     embedding_model: Optional[str] = Field("default", description="向量模型名称")
@@ -20,6 +22,7 @@ class KnowledgeBaseCreate(BaseModel):
 
 class KnowledgeBaseUpdate(BaseModel):
     """更新知识库请求"""
+
     name: Optional[str] = Field(None, min_length=1, max_length=200)
     description: Optional[str] = Field(None)
     embedding_model: Optional[str] = Field(None)
@@ -31,6 +34,7 @@ class KnowledgeBaseUpdate(BaseModel):
 
 class KnowledgeBaseInfo(ORMBaseModel):
     """知识库信息响应"""
+
     id: int
     name: str
     description: Optional[str] = None
@@ -48,6 +52,7 @@ class KnowledgeBaseInfo(ORMBaseModel):
 
 class KnowledgeBaseListResponse(BaseModel):
     """知识库列表响应"""
+
     items: List[KnowledgeBaseInfo]
     total: int
     page: int

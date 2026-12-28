@@ -1,50 +1,54 @@
 """Processors - 数据处理管道
 
-document  - 文档文本提取与智能分块
+document  - 文档文本提取与分块
 embedding - 文本向量化服务
-retrieval - 向量存储与相似度搜索
+retrieval - 重排 (可选)
 llm       - 大语言模型调用（DeepSeek / OpenAI / Mock）
 """
-from .document.document_processor import DocumentProcessor, SUPPORTED_EXTENSIONS
+
+from __future__ import annotations
+
+from .document.chunker_factory import ChunkerFactory, ChunkResult
+from .document.document_processor import SUPPORTED_EXTENSIONS, DocumentExtractionError, DocumentProcessor
 from .document.markdown_parser import (
     MarkdownBlock,
-    ParsedMarkdown,
     MarkdownParser,
+    ParsedMarkdown,
     parse_markdown,
 )
 from .document.semantic_chunker import SemanticChunker, chunk_text
-from .document.document_pipeline import (
-    DocumentChunk,
-    ProcessedDocument,
-    DocumentPipeline,
-)
 from .embedding.embedding_service import (
     BaseEmbeddingProvider,
+    CachingEmbeddingProvider,
+    EmbeddingService,
     MockEmbeddingProvider,
     RemoteAPIEmbeddingProvider,
-    EmbeddingService,
-)
-from .retrieval.vector_store import (
-    BaseVectorStore,
-    FAISSVectorStore,
-    IVFVectorStore,
-    PurePythonVectorStore,
-    VectorStoreManager,
-    _HAS_FAISS,
-    _HAS_NUMPY,
+    get_embedding_service,
+    reset_embedding_service,
 )
 from .llm.llm_service import (
     BaseLLMProvider,
-    MockLLMProvider,
-    HTTPLLMProvider,
-    LLMService,
     ChatMessage,
     ChatResult,
+    HTTPLLMProvider,
+    LLMService,
+    MockLLMProvider,
     get_llm_service,
+    reset_llm_service,
 )
+from .retrieval.reranker import (
+    BaseReranker,
+    CrossEncoderReranker,
+    KeywordReranker,
+    RerankerFactory,
+    RerankerUnavailable,
+    get_reranker,
+)
+
 
 __all__ = [
     "DocumentProcessor",
+    "DocumentExtractionError",
     "SUPPORTED_EXTENSIONS",
     "MarkdownBlock",
     "ParsedMarkdown",
@@ -52,20 +56,15 @@ __all__ = [
     "parse_markdown",
     "SemanticChunker",
     "chunk_text",
-    "DocumentChunk",
-    "ProcessedDocument",
-    "DocumentPipeline",
+    "ChunkResult",
+    "ChunkerFactory",
     "BaseEmbeddingProvider",
     "MockEmbeddingProvider",
     "RemoteAPIEmbeddingProvider",
+    "CachingEmbeddingProvider",
     "EmbeddingService",
-    "BaseVectorStore",
-    "FAISSVectorStore",
-    "IVFVectorStore",
-    "PurePythonVectorStore",
-    "VectorStoreManager",
-    "_HAS_FAISS",
-    "_HAS_NUMPY",
+    "get_embedding_service",
+    "reset_embedding_service",
     "BaseLLMProvider",
     "MockLLMProvider",
     "HTTPLLMProvider",
@@ -73,4 +72,11 @@ __all__ = [
     "ChatMessage",
     "ChatResult",
     "get_llm_service",
+    "reset_llm_service",
+    "BaseReranker",
+    "CrossEncoderReranker",
+    "KeywordReranker",
+    "RerankerFactory",
+    "RerankerUnavailable",
+    "get_reranker",
 ]

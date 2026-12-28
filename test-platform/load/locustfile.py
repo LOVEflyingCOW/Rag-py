@@ -22,29 +22,42 @@
 
 ## 运行方式
   ```
+  # 0) 装依赖 (在已经装了 backend/requirements-dev.txt 的环境里再装 locust)
+  pip install locust
+
   # 1) 起 app（任意方式，端口 8000）
   cd backend
-  ..\venv\Scripts\python.exe -m uvicorn app.main:app --port 8000
+  python -m uvicorn app.main:app --port 8000
 
   # 2) Web UI 模式（本地调试，浏览器实时看曲线）
   cd test-platform/load
-  ..\..\venv\Scripts\locust -f locustfile.py --host http://localhost:8000
+  locust -f locustfile.py --host http://localhost:8000
 
   # 3) 无头模式（CI / 一次性压测，生成 HTML 报告）
-  ..\..\venv\Scripts\locust -f locustfile.py --host http://localhost:8000 ^
+  locust -f locustfile.py --host http://localhost:8000 ^
       --headless --users 50 --spawn-rate 5 --run-time 30s ^
       --tags rag --html ../../backend/reports/locust_report.html
 
-  # 4) 一键脚本（Windows）
-  run_load.bat rag 50 5 30s
+  # 4) 一键脚本
+  run_load.bat rag 50 5 30s      (Windows)
+  ./run_load.sh rag 50 5 30s     (Linux / macOS)
   ```
 
 ## 环境变量（CI / 脚本用）
-  - LOAD_API_PREFIX: 路由前缀，默认 /api/v1
-  - LOAD_AUTH_REGISTER: 注册端点，默认 {prefix}/auth/register
-  - LOAD_AUTH_LOGIN:    登录端点，默认 {prefix}/auth/login
-  - LOAD_DEFAULT_PASSWORD: 注册默认密码，默认 Test123456
-  - LOAD_SCENARIO: 默认场景，默认 mixed（可被 --tags 覆盖）
+- LOAD_API_PREFIX: 路由前缀，默认 /api/v1
+- LOAD_AUTH_REGISTER: 注册端点，默认 {prefix}/auth/register
+- LOAD_AUTH_LOGIN:    登录端点，默认 {prefix}/auth/login
+- LOAD_DEFAULT_PASSWORD: 注册默认密码，默认 Test123456
+- LOAD_SCENARIO: 默认场景，默认 mixed（可被 --tags 覆盖）
+- LOAD_KB_ID: rag / chat 场景默认使用的知识库 ID（默认 1；rag 场景在拿不到时会自建）
+
+## 被测服务的限流
+注册和登录是匿名接口，受匿名限流（默认 30 次/分钟）约束。压测时每个虚拟用户都要注册 + 登录，
+几十个并发用户几秒钟就会触发限流，之后的请求全是 429。所以压测时要关掉被测服务的限流：
+
+    set RATE_LIMIT_ENABLED=false   # 然后再启动 app
+
+脚本遇到 429 会记为失败并提示这一点，不会把它当成「预期行为」。
 
 ## 通用化说明（新项目接入）
   1. 复制 test-platform/load/ 整个目录
@@ -53,12 +66,14 @@
      → 指向你项目的 scenarios
   4. 启 app + 跑 locust，路由前缀通过环境变量适配
 """
+
 from __future__ import annotations
 
 import os
 import random
 import time
-from typing import Optional
+
+from typing import Any, Optional
 
 from locust import HttpUser, between, tag, task
 
@@ -70,6 +85,25 @@ API_PREFIX = os.environ.get("LOAD_API_PREFIX", "/api/v1").rstrip("/")
 REGISTER_URL = os.environ.get("LOAD_AUTH_REGISTER", f"{API_PREFIX}/auth/register")
 LOGIN_URL = os.environ.get("LOAD_AUTH_LOGIN", f"{API_PREFIX}/auth/login")
 DEFAULT_PASSWORD = os.environ.get("LOAD_DEFAULT_PASSWORD", "Test123456")
+DEFAULT_KB_ID = int(os.environ.get("LOAD_KB_ID", "1"))
+
+
+def unwrap(data: Any) -> Any:
+    """取出接口统一响应包装里的 data 字段。
+
+    本项目的接口都返回 {"success": ..., "code": ..., "data": {...}}，
+    token、id 等字段在 data 里面，不在顶层。
+    """
+    if isinstance(data, dict) and "data" in data and isinstance(data["data"], (dict, list)):
+        return data["data"]
+    return data
+
+
+def rate_limited_hint(status_code: int) -> str:
+    """429 的统一提示"""
+    if status_code != 429:
+        return ""
+    return "被限流 (HTTP 429): 压测时请用 RATE_LIMIT_ENABLED=false 启动被测服务"
 
 
 # ============================================================
@@ -91,6 +125,7 @@ class BaseRAGUser(HttpUser):
 
     ⚠️ 重要：on_start 失败会直接 return，后续 task 全部跳过（避免 401 噪声）
     """
+
     # 每次请求间隔 1-3 秒（模拟真实用户）
     wait_time = between(1, 3)
 
@@ -120,11 +155,15 @@ class BaseRAGUser(HttpUser):
         ) as resp:
             # 200 / 201 = 成功；409 = 已存在（重试时可能）；其他 = 失败
             if resp.status_code in (200, 201):
-                pass
+                resp.success()
             elif resp.status_code == 409:
-                resp.failure("注册返回 409（用户名已存在）")
+                # 用户名撞了（极小概率）：不算失败，继续用同一个账号登录
+                resp.success()
             else:
-                resp.failure("注册失败: HTTP %d, body=%s" % (resp.status_code, resp.text[:200]))
+                resp.failure(
+                    "注册失败: HTTP %d%s, body=%s"
+                    % (resp.status_code, rate_limited_hint(resp.status_code), resp.text[:200])
+                )
                 return  # 注册失败后续没必要继续
 
         # 2) 登录
@@ -139,18 +178,18 @@ class BaseRAGUser(HttpUser):
             catch_response=True,
         ) as resp:
             if resp.status_code != 200:
-                resp.failure("登录失败: HTTP %d, body=%s" % (resp.status_code, resp.text[:200]))
+                resp.failure(
+                    "登录失败: HTTP %d%s, body=%s"
+                    % (resp.status_code, rate_limited_hint(resp.status_code), resp.text[:200])
+                )
                 return
-            data = resp.json()
+            data = unwrap(resp.json())
             # 兼容多种 token 字段名（access_token / token / accessToken）
-            self.token = (
-                data.get("access_token")
-                or data.get("token")
-                or data.get("accessToken")
-            )
+            self.token = data.get("access_token") or data.get("token") or data.get("accessToken")
             if not self.token:
                 resp.failure("登录响应没找到 token 字段: %s" % list(data.keys()))
                 return
+            resp.success()
 
     def _auth_headers(self) -> dict:
         """返回带 Authorization Bearer 的 headers。"""
@@ -178,11 +217,14 @@ class HealthCheckUser(BaseRAGUser):
 
     用途:
       - 验证 ASGI 中间件不死锁（大量并发）
-      - 验证限流是否生效（高 QPS 下应该开始 429）
       - 快速回归（不需要 DB / Redis 准备）
+
+    健康探针不应该被限流 (Kubernetes 会按固定频率探测它, 被限流就会被判定为故障并重启),
+    所以这里 429 记为失败。
 
     用 --tags health 单独跑这个场景。
     """
+
     abstract = False
     weight = 1  # 默认权重，--tags 没指定时混合场景里用的比例
 
@@ -198,11 +240,8 @@ class HealthCheckUser(BaseRAGUser):
         ) as resp:
             if resp.status_code == 200:
                 resp.success()
-            elif resp.status_code == 429:
-                # 限流是预期行为，标记成 success 但 locust 仍会记录这次请求
-                resp.success()
             else:
-                resp.failure("health 异常: HTTP %d" % resp.status_code)
+                resp.failure("health 异常: HTTP %d%s" % (resp.status_code, rate_limited_hint(resp.status_code)))
 
 
 # ============================================================
@@ -215,6 +254,7 @@ try:
 except ImportError as e:
     # scenarios 目录不存在时降级（只用 HealthCheckUser）
     import sys
+
     sys.stderr.write(
         "[locustfile] 警告: scenarios.ragpy_scenarios 导入失败 (%s)\n"
         "  只会跑 HealthCheckUser 场景。\n"

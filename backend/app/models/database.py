@@ -1,17 +1,22 @@
 """数据库连接管理
 
-生产级配置 (Phase 3 优化):
-1. 异步引擎 (asyncpg): pool_size + max_overflow, pool_pre_ping 断线重连
-2. 同步引擎 (psycopg2): Celery Worker / Alembic 使用
-3. SQLite 模式: 开发/测试环境, 无连接池
-4. 引擎事件监听: 连接池指标暴露
-5. 优雅关闭: dispose() 在 shutdown 时释放所有连接
+1. 异步引擎 (asyncpg / aiosqlite): API 层使用, 带连接池与断线重连
+2. 同步引擎 (psycopg2 / sqlite3): Alembic 迁移、Celery Worker 使用
+3. 表结构:
+     - SQLite (开发 / 测试): 启动时按模型建表
+     - PostgreSQL: 只由 Alembic 迁移管理。启动时检查是否已迁移到最新;
+       RUN_MIGRATIONS_ON_STARTUP=True 时先迁移 (只适合单实例)
+4. 优雅关闭: dispose() 在 shutdown 时释放所有连接
 """
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import time
-from typing import Any, AsyncGenerator, Generator, Optional
+
+from datetime import datetime
+from typing import Any, AsyncGenerator, Dict, Generator, List
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.asyncio import (
@@ -20,7 +25,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -29,6 +34,7 @@ from app.core.logging import logger
 # ============================================================
 #  辅助函数
 # ============================================================
+
 
 def _build_async_url(url: str) -> str:
     if url.startswith("postgresql://"):
@@ -46,22 +52,42 @@ def _build_sync_url(url: str) -> str:
     return url
 
 
+async_url = _build_async_url(settings.DATABASE_URL)
+sync_url = _build_sync_url(settings.DATABASE_SYNC_URL or settings.DATABASE_URL)
+_is_sqlite = "sqlite" in async_url
+
+
+# 日志里不输出连接串里的密码
+def _mask(url: str) -> str:
+    if "@" in url and "://" in url:
+        scheme, _, rest = url.partition("://")
+        creds, _, host = rest.rpartition("@")
+        user = creds.split(":", 1)[0]
+        return "%s://%s:***@%s" % (scheme, user, host)
+    return url
+
+
 # ============================================================
 #  异步引擎 (API 层使用)
 # ============================================================
 
-_async_url = _build_async_url(settings.DATABASE_URL)
-_is_sqlite = "sqlite" in _async_url
+# Python 3.12 起 sqlite3 自带的 datetime 适配器只是告警 (以后会移除)。ORM 自己会把 DateTime 参数格式化成字符串,
+# 但 text() 里直接传 datetime 的 SQL 用的是 sqlite3 的适配器 —— 这里显式注册, 行为和以前一致。
+sqlite3.register_adapter(datetime, lambda value: value.isoformat(" "))
 
 if _is_sqlite:
     async_engine: AsyncEngine = create_async_engine(
-        _async_url,
+        async_url,
         echo=settings.APP_DEBUG,
-        connect_args={"check_same_thread": False},
+        connect_args={
+            "check_same_thread": False,
+            # 写操作并发时 SQLite 会锁库, 等待这么久再报 "database is locked"
+            "timeout": settings.SQLITE_TIMEOUT_SECONDS,
+        },
     )
 else:
     async_engine: AsyncEngine = create_async_engine(
-        _async_url,
+        async_url,
         echo=settings.APP_DEBUG,
         # 基础连接数 (常驻)
         pool_size=settings.DB_POOL_SIZE,
@@ -73,18 +99,17 @@ else:
         pool_recycle=settings.DB_POOL_RECYCLE,
         # 连接前执行 SELECT 1 检测存活
         pool_pre_ping=True,
-        # asyncpg 专属参数
+        # asyncpg 的连接参数
+        # 注意: 这里只能写 asyncpg 认识的参数。以前写的 tcp_keepalives_* 是 libpq / psycopg2 的参数名,
+        # asyncpg 不认识, 一连接就 TypeError —— 也就是 PostgreSQL 模式下引擎从来没能连上过。
+        # 连接的有效性靠上面的 pool_pre_ping (用之前先 SELECT 1) 和 pool_recycle 保证。
         connect_args={
             "server_settings": {
                 # 为每条连接设置应用名 (便于 PG 监控)
                 "application_name": "rag_api",
             },
-            # 连接超时
+            # 建立连接的超时 (秒)
             "timeout": 10.0,
-            # TCP keepalive
-            "tcp_keepalives_idle": 60,
-            "tcp_keepalives_interval": 10,
-            "tcp_keepalives_count": 3,
         },
     )
 
@@ -101,18 +126,15 @@ AsyncSessionLocal = async_sessionmaker(
 #  同步引擎 (Celery Worker / Alembic 使用)
 # ============================================================
 
-_sync_url = _build_sync_url(settings.DATABASE_SYNC_URL or settings.DATABASE_URL)
-
-if "sqlite" in _sync_url:
+if _is_sqlite:
     sync_engine = create_engine(
-        _sync_url,
+        sync_url,
         echo=settings.APP_DEBUG,
-        connect_args={"check_same_thread": False},
-        pool_pre_ping=True,
+        connect_args={"check_same_thread": False, "timeout": settings.SQLITE_TIMEOUT_SECONDS},
     )
 else:
     sync_engine = create_engine(
-        _sync_url,
+        sync_url,
         echo=settings.APP_DEBUG,
         # Celery Worker 同步引擎: 每个 Worker 进程独立, 小连接池即可
         pool_size=max(5, settings.DB_POOL_SIZE // 4),
@@ -129,26 +151,23 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=sync_engine)
 
 
 # ============================================================
-#  Base + 事件监听
+#  Base + 连接池指标
 # ============================================================
 
 Base = declarative_base()
 
-# 连接池指标
 _pool_metrics = {
     "async_checkout": 0,
     "async_checkin": 0,
 }
 
-# 仅 PostgreSQL (非 SQLite) 模式下注册事件监听
 if not _is_sqlite:
-    _sync_engine_for_events = async_engine.sync_engine
 
-    @event.listens_for(_sync_engine_for_events, "checkout")
+    @event.listens_for(async_engine.sync_engine, "checkout")
     def _on_async_checkout(dbapi_connection, connection_record, connection_proxy):
         _pool_metrics["async_checkout"] += 1
 
-    @event.listens_for(_sync_engine_for_events, "checkin")
+    @event.listens_for(async_engine.sync_engine, "checkin")
     def _on_async_checkin(dbapi_connection, connection_record):
         _pool_metrics["async_checkin"] += 1
 
@@ -157,6 +176,7 @@ async def get_pool_metrics() -> dict:
     """获取异步连接池指标 (供 /health 扩展)"""
     try:
         from sqlalchemy.pool import QueuePool
+
         pool = async_engine.pool
         if isinstance(pool, QueuePool):
             return {
@@ -174,6 +194,7 @@ async def get_pool_metrics() -> dict:
 # ============================================================
 #  依赖注入
 # ============================================================
+
 
 async def get_db_dep() -> AsyncGenerator[AsyncSession, Any]:
     """异步数据库会话依赖注入"""
@@ -197,6 +218,7 @@ def get_db_sync() -> Generator[Session, Any, None]:
 #  引擎生命周期
 # ============================================================
 
+
 async def dispose_async_engine() -> None:
     """释放异步引擎的所有连接"""
     try:
@@ -219,189 +241,205 @@ def dispose_sync_engine() -> None:
 #  初始化
 # ============================================================
 
-async def init_db() -> None:
-    """异步初始化数据库"""
-    logger.info("Initializing database (async): %s", _async_url)
 
+async def init_db() -> None:
+    """应用启动时调用: 准备表结构与字典数据
+
+    - SQLite: 按模型建表 (开发 / 测试用, 不走迁移)
+    - PostgreSQL: 表结构由 Alembic 管理。这里只做检查 (或按配置先迁移),
+      检查不通过只记日志 —— 是否允许继续启动由 /health/readiness 表达
+    """
+    logger.info("Initializing database (async): %s", _mask(async_url))
     import app.models.entities  # noqa: F401
 
-    async with async_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    if not _is_sqlite:
+    if _is_sqlite:
         async with async_engine.begin() as conn:
-            await conn.execute(__import__("sqlalchemy").text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.run_sync(Base.metadata.create_all)
+        await asyncio.to_thread(_add_missing_sqlite_columns)
+        async with async_engine.begin() as conn:
+            await conn.run_sync(seed_reference_data)
+        logger.info("Database initialized (sqlite, schema created from models)")
+        return
 
-    # 种子数据 — 默认角色 + 权限（兼容 PG/SQLite，已存在则跳过）
-    await _seed_rbac()
+    from app.migrate import run_migrations, schema_status
 
-    logger.info("Database initialized successfully")
+    if settings.RUN_MIGRATIONS_ON_STARTUP:
+        run_migrations()
+    status = schema_status()
+    if status["ready"]:
+        logger.info("Database schema is up to date (alembic revision %s)", status["current"])
+    else:
+        logger.error(
+            "数据库未就绪: %s。请先执行 `alembic upgrade head` (或 python -m app.migrate)。",
+            status["detail"],
+        )
 
 
 def init_db_sync() -> None:
-    """同步初始化数据库"""
-    logger.info("Initializing database (sync): %s", _sync_url)
+    """同步初始化 (测试 fixture、脚本、Celery Worker 使用): 建表 + 字典数据
 
+    create_all 带 checkfirst: 已经由迁移建好表时什么都不做。
+    """
     import app.models.entities  # noqa: F401
 
     Base.metadata.create_all(bind=sync_engine)
+    _add_missing_sqlite_columns()
+    with sync_engine.begin() as conn:
+        seed_reference_data(conn)
 
-    _seed_rbac_sync()
 
-    logger.info("Database initialized successfully")
+def _add_missing_sqlite_columns() -> List[str]:
+    """SQLite 开发库: 给已有的表补上「模型里有、库里还没有」的列。
+
+    create_all 只建缺失的表, 不会改已有的表 —— 所以拿着旧的开发库升级代码之后,
+    新加的列 (比如 documents.error_message) 不会出现, 一查询就报 "no such column"。
+    开发库没有生产数据, 直接补列是安全的; 生产环境走 Alembic 迁移, 不经过这里。
+
+    Returns:
+        补了哪些列 ("表.列")
+    """
+    if not _is_sqlite:
+        return []
+    from sqlalchemy import inspect, text
+
+    added: List[str] = []
+    inspector = inspect(sync_engine)
+    with sync_engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            existing = {column["name"] for column in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in existing:
+                    continue
+                column_type = column.type.compile(dialect=conn.dialect)
+                conn.execute(text('ALTER TABLE "%s" ADD COLUMN "%s" %s' % (table.name, column.name, column_type)))
+                added.append("%s.%s" % (table.name, column.name))
+    if added:
+        logger.info("sqlite dev schema: added missing columns %s", added)
+    return added
 
 
-# ============================================================
-#  RBAC 种子数据（与 alembic/versions/f1a2c3d4e5f6_*.py 保持一致）
-# ============================================================
-
-_DEFAULT_ROLES = ["admin", "editor", "viewer"]
-_DEFAULT_PERMISSIONS = [
-    ("kb", "create", "创建知识库"),
-    ("kb", "read", "查看知识库"),
-    ("kb", "update", "更新知识库"),
-    ("kb", "delete", "删除知识库"),
-    ("document", "create", "上传文档"),
-    ("document", "read", "查看文档"),
-    ("document", "update", "更新文档"),
-    ("document", "delete", "删除文档"),
-    ("conversation", "create", "创建会话"),
-    ("conversation", "read", "查看会话"),
-    ("conversation", "delete", "删除会话"),
-    ("chat", "use", "使用聊天问答"),
-    ("retrieval", "use", "使用检索接口"),
-    ("user", "manage", "管理用户"),
-    ("system", "admin", "系统管理员权限"),
-]
-_ROLE_PERMISSIONS = {
-    # admin: 所有 15 个权限
-    "admin": [
-        ("kb", "create"), ("kb", "read"), ("kb", "update"), ("kb", "delete"),
-        ("document", "create"), ("document", "read"), ("document", "update"), ("document", "delete"),
-        ("conversation", "create"), ("conversation", "read"), ("conversation", "delete"),
-        ("chat", "use"), ("retrieval", "use"),
-        ("user", "manage"), ("system", "admin"),
-    ],
-    # editor: 除 user.manage / system.admin 外的业务权限
-    # 设计意图：RBAC 控制"是否允许访问该端点"，Service 层所有权再限制操作对象
-    "editor": [
-        ("kb", "create"), ("kb", "read"), ("kb", "update"), ("kb", "delete"),
-        ("document", "create"), ("document", "read"), ("document", "update"), ("document", "delete"),
-        ("conversation", "create"), ("conversation", "read"), ("conversation", "delete"),
-        ("chat", "use"), ("retrieval", "use"),
-    ],
-    # viewer: 只读 + 问答/检索
-    "viewer": [
-        ("kb", "read"),
-        ("document", "read"),
-        ("conversation", "read"),
-        ("chat", "use"), ("retrieval", "use"),
-    ],
-}
-_ROLE_DESCS = {
-    "admin": "系统管理员 — 拥有全部权限",
-    "editor": "编辑者 — 可创建/修改知识库和文档",
-    "viewer": "观察者 — 只读权限，可提问",
-}
+# 兼容旧名字
+_seed_rbac_sync = init_db_sync
 
 
 async def _seed_rbac() -> None:
-    """异步方式写入默认角色/权限（幂等）"""
-    from sqlalchemy import text
-    from app.models.entities import Role, Permission
+    """兼容旧接口: 只写字典数据"""
+    import app.models.entities  # noqa: F401
 
-    async with AsyncSessionLocal() as session:
-        # 1. 角色
-        for rn in _DEFAULT_ROLES:
-            exists = (await session.execute(
-                text("SELECT 1 FROM roles WHERE name = :n"), {"n": rn}
-            )).fetchone()
-            if not exists:
-                await session.execute(
-                    text("INSERT INTO roles (name, description) VALUES (:n, :d)"),
-                    {"n": rn, "d": _ROLE_DESCS.get(rn, "")}
-                )
-        # 2. 权限
-        for (res, act, desc) in _DEFAULT_PERMISSIONS:
-            exists = (await session.execute(
-                text("SELECT 1 FROM permissions WHERE resource = :r AND action = :a"),
-                {"r": res, "a": act}
-            )).fetchone()
-            if not exists:
-                await session.execute(
-                    text("INSERT INTO permissions (resource, action, description) VALUES (:r, :a, :d)"),
-                    {"r": res, "a": act, "d": desc}
-                )
-        await session.commit()
+    async with async_engine.begin() as conn:
+        await conn.run_sync(seed_reference_data)
 
-        # 3. role_permissions 关联
-        for rn, perms in _ROLE_PERMISSIONS.items():
-            role_row = (await session.execute(
-                text("SELECT id FROM roles WHERE name = :n"), {"n": rn}
-            )).fetchone()
-            if not role_row:
-                continue
-            rid = role_row[0]
-            for (res, act) in perms:
-                perm_row = (await session.execute(
-                    text("SELECT id FROM permissions WHERE resource = :r AND action = :a"),
-                    {"r": res, "a": act}
-                )).fetchone()
-                if not perm_row:
-                    continue
-                pid = perm_row[0]
-                exists = (await session.execute(
-                    text("SELECT 1 FROM role_permissions WHERE role_id = :rid AND permission_id = :pid"),
-                    {"rid": rid, "pid": pid}
-                )).fetchone()
-                if not exists:
-                    await session.execute(
-                        text("INSERT INTO role_permissions (role_id, permission_id) VALUES (:rid, :pid)"),
-                        {"rid": rid, "pid": pid}
+
+def schema_summary() -> Dict[str, Any]:
+    """当前连接、表数量等信息 (供健康检查 / 诊断)"""
+    started = time.perf_counter()
+    try:
+        import app.models.entities  # noqa: F401
+
+        table_count = len(Base.metadata.tables)
+    except Exception:
+        table_count = -1
+    return {
+        "dialect": "sqlite" if _is_sqlite else "postgresql",
+        "tables_in_metadata": table_count,
+        "checked_ms": round((time.perf_counter() - started) * 1000, 2),
+    }
+
+
+# ============================================================
+#  字典数据 (角色 / 权限)
+# ============================================================
+
+
+def _insert_ignore(conn, table, values: dict, conflict_columns: list):
+    """INSERT ... 遇到唯一键冲突就什么都不做 (PostgreSQL 用 ON CONFLICT, SQLite 用 OR IGNORE)"""
+    if conn.dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        return pg_insert(table).values(**values).on_conflict_do_nothing(index_elements=conflict_columns)
+    return table.insert().values(**values).prefix_with("OR IGNORE")
+
+
+def seed_reference_data(conn) -> None:
+    """写入默认角色、权限和角色-权限关联 (幂等; 同步、异步、SQLite、PostgreSQL 共用这一份逻辑)
+
+    在保存点里执行: 多个进程同时启动时即便撞上唯一约束, 也只回滚这次写入, 不影响调用方的事务。
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models.reference_data import (
+        DEFAULT_PERMISSIONS,
+        DEFAULT_ROLES,
+        ROLE_PERMISSIONS,
+        role_description,
+    )
+
+    roles = Base.metadata.tables["roles"]
+    permissions = Base.metadata.tables["permissions"]
+    role_permissions = Base.metadata.tables["role_permissions"]
+
+    try:
+        with conn.begin_nested():
+            for role_name in DEFAULT_ROLES:
+                conn.execute(
+                    _insert_ignore(conn, roles, dict(name=role_name, description=role_description(role_name)), ["name"])
+                )
+            for resource, action, description in DEFAULT_PERMISSIONS:
+                conn.execute(
+                    _insert_ignore(
+                        conn,
+                        permissions,
+                        dict(resource=resource, action=action, description=description),
+                        ["resource", "action"],
                     )
-        await session.commit()
-
-
-def _seed_rbac_sync() -> None:
-    """同步方式写入默认角色/权限（Celery Worker 等场景）"""
-    from sqlalchemy import text
-
-    with SessionLocal() as session:
-        for rn in _DEFAULT_ROLES:
-            if not session.execute(text("SELECT 1 FROM roles WHERE name = :n"), {"n": rn}).fetchone():
-                session.execute(
-                    text("INSERT INTO roles (name, description) VALUES (:n, :d)"),
-                    {"n": rn, "d": _ROLE_DESCS.get(rn, "")}
                 )
-        for (res, act, desc) in _DEFAULT_PERMISSIONS:
-            if not session.execute(
-                text("SELECT 1 FROM permissions WHERE resource = :r AND action = :a"),
-                {"r": res, "a": act}
-            ).fetchone():
-                session.execute(
-                    text("INSERT INTO permissions (resource, action, description) VALUES (:r, :a, :d)"),
-                    {"r": res, "a": act, "d": desc}
-                )
-        session.commit()
-        for rn, perms in _ROLE_PERMISSIONS.items():
-            role_row = session.execute(text("SELECT id FROM roles WHERE name = :n"), {"n": rn}).fetchone()
-            if not role_row:
-                continue
-            rid = role_row[0]
-            for (res, act) in perms:
-                perm_row = session.execute(
-                    text("SELECT id FROM permissions WHERE resource = :r AND action = :a"),
-                    {"r": res, "a": act}
-                ).fetchone()
-                if not perm_row:
-                    continue
-                pid = perm_row[0]
-                if not session.execute(
-                    text("SELECT 1 FROM role_permissions WHERE role_id = :rid AND permission_id = :pid"),
-                    {"rid": rid, "pid": pid}
-                ).fetchone():
-                    session.execute(
-                        text("INSERT INTO role_permissions (role_id, permission_id) VALUES (:rid, :pid)"),
-                        {"rid": rid, "pid": pid}
+
+            role_ids = {
+                row.name: row.id
+                for row in conn.execute(roles.select().with_only_columns(roles.c.id, roles.c.name)).all()
+            }
+            perm_ids = {
+                (row.resource, row.action): row.id
+                for row in conn.execute(
+                    permissions.select().with_only_columns(
+                        permissions.c.id, permissions.c.resource, permissions.c.action
                     )
-        session.commit()
+                ).all()
+            }
+            for role_name, perms in ROLE_PERMISSIONS.items():
+                role_id = role_ids.get(role_name)
+                if role_id is None:
+                    continue
+                for resource, action in perms:
+                    permission_id = perm_ids.get((resource, action))
+                    if permission_id is None:
+                        continue
+                    conn.execute(
+                        _insert_ignore(
+                            conn,
+                            role_permissions,
+                            dict(role_id=role_id, permission_id=permission_id),
+                            ["role_id", "permission_id"],
+                        )
+                    )
+    except IntegrityError:
+        # 另一个进程刚插入了同样的行: 字典数据已经在库里了
+        logger.info("reference data already inserted by another process")
+
+
+__all__ = [
+    "Base",
+    "AsyncSessionLocal",
+    "SessionLocal",
+    "async_engine",
+    "sync_engine",
+    "get_db_dep",
+    "get_db_sync",
+    "init_db",
+    "init_db_sync",
+    "seed_reference_data",
+    "get_pool_metrics",
+    "schema_summary",
+]

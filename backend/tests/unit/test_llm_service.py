@@ -6,29 +6,33 @@
 
 对应模块: app.processors.llm.llm_service
 """
+
 from __future__ import annotations
 
 import sys
+
 from pathlib import Path
 
 import pytest
+
 
 BACKEND = Path(__file__).resolve().parents[2]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from app.processors.llm.llm_service import (  # noqa: E402
+    BaseLLMProvider,
     ChatMessage,
     ChatResult,
-    MockLLMProvider,
-    LLMService,
-    get_llm_service,
-    BaseLLMProvider,
     HTTPLLMProvider,
+    LLMService,
+    MockLLMProvider,
+    get_llm_service,
 )
 
 
 # ---- ChatMessage / ChatResult dataclass 契约 ----
+
 
 def test_chat_message_basic():
     m = ChatMessage(role="user", content="hi")
@@ -54,6 +58,7 @@ def test_chat_result_usage_when_present():
 
 # ---- BaseLLMProvider token 估算 ----
 
+
 def test_base_provider_count_tokens():
     p = MockLLMProvider()  # 子类继承 count_tokens
     # 纯空字符
@@ -61,20 +66,20 @@ def test_base_provider_count_tokens():
     # 正常文本
     assert p.count_tokens("hello world how are you today") > 0
     # _total_tokens 累加
-    total = p._total_tokens([ChatMessage(role="user", content="hi"),
-                              ChatMessage(role="assistant", content="ok")])
+    total = p._total_tokens([ChatMessage(role="user", content="hi"), ChatMessage(role="assistant", content="ok")])
     assert total >= 4  # 至少有字符
 
 
 # ---- MockLLMProvider 生成 ----
 
+
 def test_mock_provider_generate_ok():
     """MockLLMProvider 的对外入口是 chat() / chat_stream(), generate() 是内部私有方法。"""
     p = MockLLMProvider()
     r = p.chat(
-        [ChatMessage(role="system", content="sys"),
-         ChatMessage(role="user", content="用户问题")],
-        temperature=0.0, max_tokens=50,
+        [ChatMessage(role="system", content="sys"), ChatMessage(role="user", content="用户问题")],
+        temperature=0.0,
+        max_tokens=50,
     )
     assert isinstance(r, ChatResult)
     assert r.success
@@ -103,6 +108,7 @@ def test_mock_stream_returns_iterable_of_chat_result():
 
 # ---- LLMService 调度 ----
 
+
 def test_llm_service_default_provider_is_mock():
     """settings.LLM_PROVIDER 默认是空或 mock，且没有 API key → 必回退 Mock。"""
     svc = LLMService()
@@ -124,6 +130,7 @@ def test_get_llm_service_singleton():
 
 # ---- Base class 接口约束 ----
 
+
 def test_base_provider_chat_not_implemented():
     class Dumb(BaseLLMProvider):
         pass
@@ -134,6 +141,7 @@ def test_base_provider_chat_not_implemented():
 
 # ---- HTTPLLMProvider 参数结构 ----
 
+
 def test_http_provider_requires_api_url():
     # API url 必需，key 可以为空串（实际会在调用时报错）
     p = HTTPLLMProvider(
@@ -143,3 +151,22 @@ def test_http_provider_requires_api_url():
         provider_name="custom",
     )
     assert p.provider_name == "custom"
+
+
+# ---- 流式拆分不丢字符 ----
+
+
+def test_mock_stream_pieces_join_back_to_the_original_answer():
+    """流式回答是把完整回答拆成片段再拼回去的: 拼回去必须一字不差。
+
+    回归: 以前的分词正则不认括号、引号、#, 这些符号在流式回答里直接消失, [来源 #1] 变成 "来源 1"。
+    """
+    from app.processors.llm.llm_service import _split_for_stream
+
+    answer = '根据知识库：退款三十天内到账 [来源 #1]（Mock 模式） "原路退回" - 3~5 个工作日 <b>&amp;</b> 100%'
+
+    pieces = _split_for_stream(answer)
+
+    assert "".join(pieces) == answer
+    assert all(pieces), "没有空片段"
+    assert len(pieces) > 1, "确实是分片输出的"

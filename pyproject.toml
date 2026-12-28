@@ -7,8 +7,11 @@
 #   3) GitHub Actions CI 可以 `ruff check .`、`mypy app`、`pytest` 直接调用
 #
 # 踩坑 & 注意:
-#   - Py3.7 项目必须显式 target-version = "py37", 否则 ruff 会建议用 match-case / dict | dict
-#     等 Py3.10+ 语法, 导致「本地通过, CI 报错」
+#   - 项目支持 Python 3.11 / 3.12 (CI 和 Docker 用 3.11)。下面三处版本声明必须保持一致:
+#       requires-python、[tool.ruff] target-version、[tool.mypy] python_version
+#   - ruff 遇到不认识的配置项会拒绝加载整个文件 (退出码 2)。如果 CI 的 lint 步骤被
+#     continue-on-error 掩盖, 就会一直显示通过。改完本文件后务必在 backend/ 下跑一次
+#     `ruff check . --config ../pyproject.toml` 确认能加载。
 #   - mypy 的 ignore_missing_imports = True 是为了:
 #       a) typing_extensions 部分新特性没 stub  b) 外部包没装 .pyi
 #     如果未来想做严格类型检查可以改成部分忽略 ([[tool.mypy.overrides]] 按模块开关)
@@ -23,9 +26,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rag-py-backend"
-version = "0.6.0"
+# 必须和 backend/app/core/config.py 的 APP_VERSION 一致 (FastAPI 的版本和 /health 里的版本都从它来);
+# 两处不一致时 tests/phases/test_phase5_observability.py 会失败
+version = "2.1.0"
 description = "RAG Knowledge Base Backend (FastAPI + PostgreSQL pgvector + Celery)"
-requires-python = ">=3.7,<4.0"
+requires-python = ">=3.11,<3.13"
 readme = "README.md"  # 可选, 缺失时 setuptools 不报错
 dependencies = []  # 依赖统一写在 backend/requirements.txt
 
@@ -39,9 +44,11 @@ exclude = ["tests*", "docs*", "venv*"]
 #  ruff (lint + format, 替代 flake8 + isort + black)
 # ============================================================
 [tool.ruff]
-target-version = "py37"
+target-version = "py311"
 line-length = 120
 src = ["backend/app", "backend/tests", "backend/alembic"]
+# 文档里的代码块不参与格式化 (避免一次格式化改动几千行 Markdown)
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 # R: 重构建议   E/W: pycodestyle 风格  F: pyflakes 导入/未使用
@@ -51,9 +58,12 @@ select = ["E", "W", "F", "I", "R", "UP", "B", "SIM", "PERF"]
 ignore = [
     "E501",   # line-length 交给 formatter 处理 (lint 里跳过, 避免重复)
     "B008",   # do not perform function calls in argument defaults — FastAPI 大量用 Depends(X())
-    "UP006",  # 用 list/dict 代替 List/Dict — 项目保留 Pydantic v1 下的 typing.List 用法
+    "UP006",  # 用 list/dict 代替 List/Dict — 项目锁定 pydantic v1, 保留 typing.List 写法
     "UP007",  # 同上 Optional[X] / Union[A,B]
-    "UP035",  # typing_extensions.import 提醒 — 我们是为了 Py3.7 兼容
+    "UP045",  # 同上 (Optional[X] -> X | None 的变体规则)
+    "UP035",  # typing_extensions.import 提醒 — pydantic v1 下部分类型仍需从它导入
+    "UP031",  # % 格式化改 f-string — 日志沿用 logger.info("... %s", x) 的惰性格式化, 不改
+    "B905",   # zip() 未显式指定 strict — 保持 zip 在长度不一致时的既有行为
     "PERF203",# try/except 放在循环里的提醒 — Celery/asyncio 里常规做法
 ]
 # 排除的目录/文件
@@ -84,7 +94,6 @@ lines-between-types = 1
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
-indent-width = 4
 line-ending = "lf"
 skip-magic-trailing-comma = false
 
@@ -93,7 +102,7 @@ skip-magic-trailing-comma = false
 #  mypy (静态类型检查)
 # ======================================================================
 [tool.mypy]
-python_version = "3.7"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_ignores = false
 ignore_missing_imports = true
@@ -124,19 +133,13 @@ module = ["tests.*"]
 ignore_errors = true
 
 # ======================================================================
-#  PHASE 7 · 渐进式 mypy 收紧 (P0-O-0.1)
-#  基线: 178 errors in 27 files (共 81 source files)
+#  PHASE 7 · 渐进式 mypy 收紧
 #  策略:
-#    1) 先把整个 app.* 列入 ignore_errors, 保证 mypy 退出码立刻 0 (CI 不挂)
-#    2) 每个 Sprint 挑 1 个要严格化的模块, 在【这条 override 之前】插入:
-#         [[tool.mypy.overrides]]
-#         module = ["app.services.kb_service"]
-#         ignore_errors = false   # 或直接 ignore_errors=false + warn_return_any=true 严格
-#    3) 该模块 mypy 退出码 0 后, 就永久保留, 下个 Sprint 继续解相邻模块
+#    1) 不再对 app.* 整体 ignore_errors (那等于没检查)。
+#    2) 现存错误记录在 backend/mypy-baseline.txt, 由 backend/scripts/typecheck.py 比对:
+#       出现基线以外的新错误 → 失败; 基线里的错误被修掉 → 提示把它从基线删掉 (只减不增)。
+#    3) 本地 / CI 都用同一个命令: python backend/scripts/typecheck.py
 # ======================================================================
-[[tool.mypy.overrides]]
-module = ["app.*"]
-ignore_errors = true
 
 
 # ============================================================
@@ -160,8 +163,10 @@ omit = [
 ]
 
 [tool.coverage.report]
-# 报告最低及格线: unit+integration 整体 > 55%, 核心模块 > 70%
-fail_under = 55
+# 及格线: 低于它 pytest 直接以失败退出 (pytest.ini 里用 --cov-config 指到本文件, 所以这条是真的会生效的)。
+# 2026-12-25 实测 SQLite 67%、PostgreSQL 67.5%; 定在 65, 留出平台差异的余量。
+# 路线图的目标是分步提到 80 —— 再往上要先补 main.py 启动流程、中间件和 Celery 任务 (现在在 omit 里) 的覆盖。
+fail_under = 65
 show_missing = true
 skip_covered = false
 exclude_lines = [

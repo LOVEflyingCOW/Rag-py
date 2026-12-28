@@ -9,12 +9,11 @@
 from __future__ import annotations
 
 import uuid
-import time
 
-from fastapi import Request, Response
+from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.core.logging import bind_request_context, clear_request_context, _HAS_STRUCTLOG
+from app.core.logging import bind_request_context, clear_request_context
 
 
 class TracingMiddleware(BaseHTTPMiddleware):
@@ -29,8 +28,8 @@ class TracingMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
-        # 跳过健康检查和指标端点
-        if request.url.path in ("/health", "/health/ping", "/metrics"):
+        # 探针和指标端点不需要 trace: 不绑定上下文 (每次探针都绑定 / 清理一次没有必要)
+        if request.url.path.startswith("/health"):
             return await call_next(request)
 
         # 1. 获取或生成 trace_id
@@ -73,6 +72,7 @@ try:
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
     _HAS_OTEL = True
 except ImportError:
     _HAS_OTEL = False
@@ -90,6 +90,7 @@ def setup_tracing(otlp_endpoint: str = "http://localhost:4317"):
     provider = TracerProvider()
     try:
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+
         otlp_exporter = OTLPSpanExporter(endpoint=otlp_endpoint)
         provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
     except ImportError:

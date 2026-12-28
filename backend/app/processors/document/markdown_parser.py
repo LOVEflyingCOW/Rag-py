@@ -16,11 +16,13 @@
   2. 纯函数 —— parse(text) 仅依赖输入，无副作用
   3. 信息保留 —— 每个语义块保留原始文本 + 规范化文本
 """
+
 from __future__ import annotations
 
 import re
+
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List
 
 
 # ============================================================
@@ -28,23 +30,24 @@ from typing import List, Optional
 # ============================================================
 
 BLOCK_TYPES = (
-    "heading",      # 标题: #, ##, ###
-    "paragraph",    # 普通段落: 纯文本
-    "code",         # 代码块: ``` ... ```
-    "list",         # 列表: -, *, 1. 2.
-    "table",        # 表格: | col1 | col2 |
-    "quote",        # 引用: > ...
-    "thematic",     # 分隔线: ---
+    "heading",  # 标题: #, ##, ###
+    "paragraph",  # 普通段落: 纯文本
+    "code",  # 代码块: ``` ... ```
+    "list",  # 列表: -, *, 1. 2.
+    "table",  # 表格: | col1 | col2 |
+    "quote",  # 引用: > ...
+    "thematic",  # 分隔线: ---
 )
 
 
 @dataclass
 class MarkdownBlock:
     """一个结构化的 Markdown 语义块"""
-    block_type: str                    # BLOCK_TYPES 之一
-    content: str                       # 规范化后的文本内容（用于后续分块/向量化）
-    raw: str                           # 原始文本（保留 Markdown 语法）
-    level: int = 0                     # 标题层级（1-6），其他类型为 0
+
+    block_type: str  # BLOCK_TYPES 之一
+    content: str  # 规范化后的文本内容（用于后续分块/向量化）
+    raw: str  # 原始文本（保留 Markdown 语法）
+    level: int = 0  # 标题层级（1-6），其他类型为 0
     meta: dict = field(default_factory=dict)  # 额外信息（代码块的语言、列表项数等）
 
     @property
@@ -55,6 +58,7 @@ class MarkdownBlock:
 @dataclass
 class ParsedMarkdown:
     """解析结果 —— 结构化 Markdown"""
+
     blocks: List[MarkdownBlock]
     original_text: str
 
@@ -72,24 +76,23 @@ class ParsedMarkdown:
         for b in self.blocks:
             counts[b.block_type] = counts.get(b.block_type, 0) + 1
         parts = ["%s=%d" % (k, v) for k, v in counts.items()]
-        return "blocks=%d (%s), total_chars=%d" % (
-            len(self.blocks), ", ".join(parts), self.total_chars
-        )
+        return "blocks=%d (%s), total_chars=%d" % (len(self.blocks), ", ".join(parts), self.total_chars)
 
 
 # ============================================================
 # Markdown 解析器
 # ============================================================
 
+
 class MarkdownParser:
-    '''Markdown 结构化解析器
+    """Markdown 结构化解析器
 
     用法示例:
         parser = MarkdownParser()
         parsed = parser.parse("# 标题\\n\\n这里是一段正文。\\n\\n- 列表项 1\\n- 列表项 2")
         for block in parsed.blocks:
             print("[%s L%d] %s" % (block.block_type, block.level, block.content[:40]))
-    '''
+    """
 
     # --- 正则 ---
     RE_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -120,9 +123,7 @@ class MarkdownParser:
 
             # --- 分隔线 ---
             if self.RE_THEMATIC.match(line) and len(line.strip()) <= 50:
-                blocks.append(MarkdownBlock(
-                    block_type="thematic", content="", raw=line, level=0
-                ))
+                blocks.append(MarkdownBlock(block_type="thematic", content="", raw=line, level=0))
                 i += 1
                 continue
 
@@ -131,13 +132,15 @@ class MarkdownParser:
             if m:
                 level = len(m.group(1))
                 content = m.group(2).strip()
-                blocks.append(MarkdownBlock(
-                    block_type="heading",
-                    content=content,
-                    raw=line,
-                    level=level,
-                    meta={"level": level},
-                ))
+                blocks.append(
+                    MarkdownBlock(
+                        block_type="heading",
+                        content=content,
+                        raw=line,
+                        level=level,
+                        meta={"level": level},
+                    )
+                )
                 i += 1
                 continue
 
@@ -157,13 +160,15 @@ class MarkdownParser:
                     j += 1
                 code_text = "\n".join(code_lines).strip()
                 raw_text = "\n".join(lines[i:j])
-                blocks.append(MarkdownBlock(
-                    block_type="code",
-                    content=code_text,
-                    raw=raw_text,
-                    level=0,
-                    meta={"language": lang, "line_count": len(code_lines)},
-                ))
+                blocks.append(
+                    MarkdownBlock(
+                        block_type="code",
+                        content=code_text,
+                        raw=raw_text,
+                        level=0,
+                        meta={"language": lang, "line_count": len(code_lines)},
+                    )
+                )
                 i = j
                 continue
 
@@ -180,10 +185,15 @@ class MarkdownParser:
                         break
                 content = "\n".join(quote_lines).strip()
                 raw = "\n".join(lines[i:j])
-                blocks.append(MarkdownBlock(
-                    block_type="quote", content=content, raw=raw, level=0,
-                    meta={"line_count": len(quote_lines)},
-                ))
+                blocks.append(
+                    MarkdownBlock(
+                        block_type="quote",
+                        content=content,
+                        raw=raw,
+                        level=0,
+                        meta={"line_count": len(quote_lines)},
+                    )
+                )
                 i = j
                 continue
 
@@ -206,10 +216,15 @@ class MarkdownParser:
                 if not content:
                     content = "表头: " + ", ".join(h.strip() for h in header_cells)
                 raw = "\n".join(lines[i:j])
-                blocks.append(MarkdownBlock(
-                    block_type="table", content=content, raw=raw, level=0,
-                    meta={"header": header_cells, "row_count": len(data_rows)},
-                ))
+                blocks.append(
+                    MarkdownBlock(
+                        block_type="table",
+                        content=content,
+                        raw=raw,
+                        level=0,
+                        meta={"header": header_cells, "row_count": len(data_rows)},
+                    )
+                )
                 i = j
                 continue
 
@@ -225,16 +240,21 @@ class MarkdownParser:
                     else:
                         # 继续：列表项可能有多行（下一行缩进）
                         if j > i and lines[j].startswith(" ") and lines[j].strip():
-                            list_items[-1] = (list_items[-1] + " " + lines[j].strip())
+                            list_items[-1] = list_items[-1] + " " + lines[j].strip()
                             j += 1
                         else:
                             break
                 content = "\n".join("- " + item for item in list_items if item)
                 raw = "\n".join(lines[i:j])
-                blocks.append(MarkdownBlock(
-                    block_type="list", content=content, raw=raw, level=0,
-                    meta={"item_count": len(list_items)},
-                ))
+                blocks.append(
+                    MarkdownBlock(
+                        block_type="list",
+                        content=content,
+                        raw=raw,
+                        level=0,
+                        meta={"item_count": len(list_items)},
+                    )
+                )
                 i = j
                 continue
 
@@ -253,9 +273,14 @@ class MarkdownParser:
             if para_lines:
                 content = " ".join(para_lines).strip()
                 raw = "\n".join(lines[i:j])
-                blocks.append(MarkdownBlock(
-                    block_type="paragraph", content=content, raw=raw, level=0,
-                ))
+                blocks.append(
+                    MarkdownBlock(
+                        block_type="paragraph",
+                        content=content,
+                        raw=raw,
+                        level=0,
+                    )
+                )
             i = j if j > i else i + 1
 
         # 收尾：如果最后有未处理的空列表块，忽略
@@ -269,8 +294,7 @@ class MarkdownParser:
             parts = parts[1:]
         if parts.endswith("|"):
             parts = parts[:-1]
-        cells = [c.strip() for c in parts.split("|")]
-        return cells
+        return [c.strip() for c in parts.split("|")]
 
     # Markdown 行内格式（粗体/斜体/删除线/行内代码）
     _RE_INLINE_BOLD = re.compile(r"(\*\*|__)(?P<body>.*?)\1")
@@ -290,22 +314,19 @@ class MarkdownParser:
         s = cls._RE_INLINE_CODE.sub(r"\1", s)
         s = cls._RE_INLINE_BOLD.sub(r"\g<body>", s)
         s = cls._RE_INLINE_ITALIC.sub(r"\g<body>", s)
-        s = cls._RE_INLINE_STRIPE.sub(r"\g<body>", s)
-        return s
+        return cls._RE_INLINE_STRIPE.sub(r"\g<body>", s)
 
     def to_plain_text(self, text: str) -> str:
         """便捷方法：解析 Markdown 并返回纯文本（拼接所有块的 content，并剥离行内格式）"""
         parsed = self.parse(text or "")
-        parts: List[str] = []
-        for b in parsed.blocks:
-            if b.content:
-                parts.append(self._strip_inline_format(b.content))
+        parts: List[str] = [self._strip_inline_format(b.content) for b in parsed.blocks if b.content]
         return "\n".join(parts)
 
 
 # ============================================================
 # 便捷函数
 # ============================================================
+
 
 def parse_markdown(text: str) -> ParsedMarkdown:
     """解析 Markdown（便捷函数）"""

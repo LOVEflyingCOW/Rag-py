@@ -1,0 +1,65 @@
+<section class="chapter">
+  <h2>第 6 章 Web 层与安全: 默认拒绝, 不信令牌里的角色</h2>
+  <p>知识库里有公司的制度文档, 不该看的人不能看。这一章讲权限模型、几个真实修掉的安全缺陷, 以及「坏配置不让启动」。</p>
+
+  <h3>6.1 权限: 令牌只证明「你是谁」, 「你能做什么」每次查库</h3>
+  {{code:backend/app/api/dependencies.py|start=async def user_has_permission(|end=    return row is not None|title=一次联表查询: 用户 → 角色 → 权限}}
+  {{code:backend/app/api/dependencies.py|start=def require_permission(|end=    return checker|title=接口上声明权限: 依赖注入}}
+  <p><code>@router.post("")</code> 下面的接口函数写 <code>user: CurrentUser = Depends(require_permission("kb", "create"))</code>,
+  FastAPI 就会在进函数之前先跑这个 checker: 没登录 401, 没权限 403 (错误信息里写明缺的是哪个权限)。角色和权限的定义在字典数据里, 是唯一来源:</p>
+  {{code:backend/app/models/reference_data.py|start=ROLE_PERMISSIONS: Dict|end=("retrieval", "use"),|after=1|title=三个角色; 每一条权限都必须有接口在检查}}
+  <p>归属 (<b>能不能动这条数据</b>) 不在权限里, 在 <code>services/access.py</code>: 私有知识库只有所有者、同租户或管理员可见, 公开的对所有人可读。
+  「能不能用这个功能」和「能不能动这条数据」是两层, 缺一不可。</p>
+
+  <div class="pit"><b>D5: 没有角色的用户通过所有权限检查。</b>原来的判断是「用户的角色列表里有没有包含这个权限的角色」, 空列表落进了既不是这个也不是那个的空档,
+  结果什么都没拒绝。修法: <b>默认拒绝</b>, 没有任何角色的用户一律 403; 同时把种子里 15 个权限逐个核对, 8 个没被任何接口检查的补上了检查 (或从种子里删掉)。
+  一条原则: <em>没有任何接口在用的权限只会让人误以为那里有保护</em>。</div>
+  <div class="pit"><b>管理员身份以前信的是 JWT 里的声明。</b>令牌是签发那一刻的快照: 撤掉角色之后, 令牌在过期前照样好用。现在 <code>is_admin</code> 和角色都从数据库读,
+  撤权立即生效 (代价是每个带权限的请求多一次查询, 角色随用户一起加载)。</div>
+
+  <h3>6.2 令牌和密钥</h3>
+  {{code:backend/app/services/webhook_tokens.py|start=async def authenticate(|end=    return None|title=集成渠道的令牌: 库里只存哈希, 按哈希查}}
+  <p>令牌是 <code>secrets</code> 生成的随机串, 生成时只给用户看一次, 库里存 SHA-256 和一个辨认用的前缀。它有过期时间, 可以单独吊销。
+  日志和审计里令牌被打码。密码用 argon2 哈希; 刷新令牌也只存哈希、可吊销。</p>
+  <div class="pit"><b>D3: webhook 令牌可以用源码里的默认 salt 伪造。</b>以前的令牌是用 SECRET_KEY 和日期<em>算</em>出来的, 而且有默认 salt ——
+  任何人都能对任意知识库写数据。换成随机串 + 只存哈希之后, 库被读走也拿不到可用的令牌。</div>
+
+  <h3>6.3 限流、幂等、审计</h3>
+  <ul>
+    <li><b>限流</b>: 按用户 / IP 的滑动窗口, 窗口放在 Redis 里, 用 Lua 脚本保证「读 + 写」是原子的。匿名按 IP, 登录按用户 id, 管理员单独一个更高的额度。</li>
+    <li><b>幂等</b>: 带同一个 <code>Idempotency-Key</code> 的重复 POST 返回第一次的响应 (键绑定用户)。</li>
+    <li><b>审计</b>: 记状态码和脱敏后的请求体; 密码、令牌字段写入前打码。</li>
+  </ul>
+  <div class="pit"><b>D4: 限流可以被绕过。</b>以前按「Bearer 令牌的哈希」分桶 —— 令牌不校验, 随便编一个不同的字符串就是一个新的桶。现在令牌先校验, 再按用户 id 分桶。
+  <b>D11:</b> 健康探针没有豁免限流, k8s 高频探测会被打成 429 —— 现在 <code>/health/*</code> 在白名单里。
+  <b>D15:</b> 审计日志明文保存了 <code>refresh_token</code>。</div>
+
+  <h3>6.4 启动校验: 坏配置直接起不来</h3>
+  {{code:backend/app/core/config.py|start=    def validate_for_runtime(|end=            raise RuntimeError(|title=启动校验: 每一条都对应一个真实事故}}
+  <p>每条规则背后都有一个真实问题: 空密钥在开发模式下能启动, 第一个登录请求 500 (HMAC 的 key 不能为空); CI 里 lint 从未真正执行, 所以占位密钥一直在「绿」的 CI 里被放过;
+  字面哈希 embedding 被当成正式实现部署。校验放在 <code>create_app()</code> 的第一行。</p>
+
+  <div class="pit"><b>每个接口的响应里都多出一个 <code>model_config</code> 字段。</b>按 README 从零冒烟时才看见: 统一响应信封 <code>ApiResponse</code> 写了
+  <code>model_config = ConfigDict(from_attributes=True)</code>, 而 pydantic v1 下的兼容 <code>ConfigDict</code> 返回的是一个普通 dict ——
+  pydantic 把它当成一个叫 <code>model_config</code> 的<b>字段</b>, 于是每个响应都带着 <code>{"from_attributes": true}</code>。
+  900 多条测试全绿, 因为它们只断言「有的键」, 没断言「没有多余的键」。修法: 去掉那行 (ApiResponse 只用关键字参数构造), 并加一条断言信封恰好是五个键的测试。</div>
+
+  <h3>6.5 缺陷清单: 每一条是怎么发现的</h3>
+  <table>
+    <tr><th>编号</th><th>问题</th><th>怎么发现 / 怎么修</th></tr>
+    <tr><td>D1</td><td>删除文档后内容仍留在向量索引里</td><td>向量和 chunk 存在同一行, 删行即删向量 (第 2 章)</td></tr>
+    <tr><td>D2</td><td>新上传的文档对检索不可见, 直到重启</td><td>进程内索引按 (条数, 最小 id, 最大 id) 判断过期</td></tr>
+    <tr><td>D4</td><td>限流可绕过</td><td>先校验令牌, 再按用户分桶</td></tr>
+    <tr><td>D5</td><td>没角色的用户通过所有检查</td><td>默认拒绝; 权限逐个核对</td></tr>
+    <tr><td>D12</td><td>默认 SECRET_KEY 不校验</td><td>启动校验 (6.4)</td></tr>
+    <tr><td>D13</td><td>embeddings 接口未鉴权、agent/run 匿名可调</td><td>加权限, <code>max_turns</code> 加上限</td></tr>
+    <tr><td>D14</td><td>OAuth 按用户名关联账号 (可被抢先注册), 令牌经 URL 回传</td><td>按 provider + uid 关联; 一次性授权码换令牌</td></tr>
+    <tr><td>D16</td><td>async 路由里同步调用 LLM / 解析 / 向量化</td><td>全部放到线程池 (<code>asyncio.to_thread</code>)</td></tr>
+    <tr><td>D21/D22</td><td>ruff 加载不了配置; CI 的环境变量名写错</td><td>CI 每一步都能阻断, 不再 <code>continue-on-error</code></td></tr>
+    <tr><td>D25</td><td>版本号三处不一致</td><td>单一来源 + 一致性测试</td></tr>
+  </table>
+  <p>完整的 28 条在 <code>docs/ROADMAP.md</code> 第 4.3 节, 每一条都对应一个里程碑任务和一个回归测试。</p>
+
+  <div class="try">用一个 <code>viewer</code> 角色的用户 (<code>grant_role</code> fixture 可以造) 去调 <code>POST /knowledge-bases</code>: 应该是 403,
+  错误信息里写着 <code>缺少 kb:create 权限</code>。再把 <code>APP_ENV</code> 设成 <code>production</code>、不配 SECRET_KEY, 启动: 应该直接退出并说明原因。</div>
+</section>

@@ -1,133 +1,181 @@
-version: "3.9"
+# ============================================================
+#  RAG-PY 编排文件 (Docker Compose v2)
+#
+#  常用命令 (在仓库根目录执行):
+#    docker compose up -d postgres redis                 # 开发: 只起依赖, API 在宿主机上跑
+#    docker compose --profile full up -d --build         # 整套: 迁移 → API + worker + beat
+#    docker compose --profile full logs -f migrate       # 看迁移输出
+#    docker compose --profile full down                  # 停掉 (加 -v 连数据一起删)
+#
+#  口令 / 密钥 / 端口 / LLM key 都从环境变量读 (compose 自动读同目录的 .env):
+#    cp .env.example .env   然后至少改 POSTGRES_PASSWORD; 要对外服务再改 APP_ENV 和 SECRET_KEY。
+#  APP_ENV=production 时应用会拒绝启动, 如果 SECRET_KEY 没设 / 太短, APP_DEBUG=true,
+#  或 embedding 还是内置的字面哈希向量 (没有语义) 且没有放行 —— 换成远程 API 或本地模型, 见 .env.example 的 Embedding 一节。
+#
+#  服务没有固定容器名: 想和另一套并存 (或端口被占) 时换个项目名和端口即可:
+#    docker compose -p ragpy2 --env-file .env.test --profile full up -d
+#
+#  消息队列是 Redis (DB 1 做 broker, DB 2 存结果), 不需要 RabbitMQ。
+# ============================================================
+
+x-app-build: &app-build
+  context: ./backend
+  dockerfile: ../docker/Dockerfile
+  target: api
+  # INSTALL_ML=1: 额外安装本地模型依赖 (EMBEDDING_PROVIDER=local_model 时需要)
+  args:
+    INSTALL_ML: "${INSTALL_ML:-0}"
+
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-development}
+  APP_DEBUG: "false"
+  # 默认值就是代码里的占位密钥: 本地开发够用, APP_ENV=production 时应用会直接拒绝启动
+  SECRET_KEY: ${SECRET_KEY:-change-this-in-production}
+  DATABASE_URL: postgresql+asyncpg://rag_user:${POSTGRES_PASSWORD:-rag_dev_password}@postgres:5432/rag_system
+  DATABASE_SYNC_URL: postgresql+psycopg2://rag_user:${POSTGRES_PASSWORD:-rag_dev_password}@postgres:5432/rag_system
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+  DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+  DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-3.5-turbo}
+  # embedding: 默认 auto = 内置的字面哈希向量 (只适合开发)。生产环境换成 remote_api 或 local_model, 见 .env.example
+  EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
+  EMBEDDING_ALLOW_HASH: ${EMBEDDING_ALLOW_HASH:-false}
+  # 必须和模型的维度一致 (bge-small-zh-v1.5 = 512, bge-m3 = 1024): 它决定数据库向量列的类型
+  EMBEDDING_DEFAULT_DIM: ${EMBEDDING_DEFAULT_DIM:-384}
+  EMBEDDING_API_URL: ${EMBEDDING_API_URL:-}
+  EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+  EMBEDDING_LOCAL_MODEL: ${EMBEDDING_LOCAL_MODEL:-BAAI/bge-small-zh-v1.5}
+  EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-}
+  # 本地模型的下载源和缓存位置: 缓存在命名卷 model_cache 里; 容器访问不了 huggingface.co 时把 HF_ENDPOINT 指向镜像站
+  HF_ENDPOINT: ${HF_ENDPOINT:-}
+  HF_HOME: /app/.cache/huggingface
+
+x-postgres-ready: &postgres-ready
+  postgres:
+    condition: service_healthy
+
+x-app-ready: &app-ready
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
 
 services:
   # ---- PostgreSQL 16 + pgvector ----
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: rag-postgres
     environment:
       POSTGRES_DB: rag_system
       POSTGRES_USER: rag_user
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag_dev_password}
     ports:
-      - "5432:5432"
+      # 宿主机端口可改 (默认 5432), 避免和本机已有的 PostgreSQL 冲突
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rag_user -d rag_system"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 6
     restart: unless-stopped
 
   # ---- Redis 7 ----
   redis:
     image: redis:7-alpine
-    container_name: rag-redis
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
-      retries: 5
+      retries: 6
     restart: unless-stopped
 
-  # ---- RabbitMQ (Phase 3 预留) ----
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: rag-rabbitmq
-    environment:
-      RABBITMQ_DEFAULT_USER: rag_user
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-rag_password}
-      RABBITMQ_DEFAULT_VHOST: rag_vhost
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
+  # ---- 数据库迁移: alembic upgrade head, 跑完就退出; api / worker 等它成功后才启动 ----
+  migrate:
+    build: *app-build
+    image: rag-py-backend:local
+    command: ["python", "-m", "app.migrate"]
+    environment: *app-env
+    depends_on: *postgres-ready
+    restart: "no"
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    restart: unless-stopped
+      disable: true
     profiles:
       - full
 
-  # ---- API 服务 (可选: 本地开发时不用 Docker 跑 API) ----
+  # ---- API 服务 ----
   api:
-    build:
-      context: ./backend
-      dockerfile: ../docker/Dockerfile
-    container_name: rag-api
+    build: *app-build
+    image: rag-py-backend:local
+    environment: *app-env
     ports:
-      - "8000:8000"
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://rag_user:rag_dev_password@postgres:5432/rag_system
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/1
-      - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - LLM_PROVIDER=${LLM_PROVIDER:-mock}
-      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      - "${API_PORT:-8000}:8000"
+    depends_on: *app-ready
     volumes:
-      - ./backend/data:/app/data
+      # 上传文件 / 日志都在容器的 /app/data; 用命名卷 (目录归属按镜像里的 rag 用户初始化)
+      - app_data:/app/data
+      # 本地 embedding / 重排模型下载在这里 (HF 缓存); 重建容器不用重新下载
+      - model_cache:/app/.cache
     restart: unless-stopped
     profiles:
       - full
 
-  # ---- Celery Worker (后台任务) ----
+  # ---- Celery Worker (大文档解析 / 审计日志等后台任务) ----
   celery-worker:
     build:
-      context: ./backend
-      dockerfile: ../docker/Dockerfile
-    container_name: rag-celery-worker
-    command: celery -A app.core.celery_app worker --loglevel=info --pool=solo --queues=audit,document,default
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://rag_user:rag_dev_password@postgres:5432/rag_system
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/1
-      - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - LLM_PROVIDER=${LLM_PROVIDER:-mock}
-    depends_on:
-      redis:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
+      <<: *app-build
+      target: worker
+    image: rag-py-backend:local
+    command: ["celery", "-A", "app.core.celery_app", "worker", "--loglevel=info", "--concurrency=2", "--max-tasks-per-child=100"]
+    environment: *app-env
+    depends_on: *app-ready
     volumes:
-      - ./backend/data:/app/data
+      - app_data:/app/data
+      - model_cache:/app/.cache
     restart: unless-stopped
+    healthcheck:
+      # 进程在不代表在消费: 每 30 秒 ping 一次, 没有pong 就算不健康
+      test: ["CMD-SHELL", "celery -A app.core.celery_app inspect ping --timeout=10 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
     profiles:
       - full
 
-  # ---- Celery Beat (定时任务调度) ----
+  # ---- Celery Beat (定时任务: 卡死文档重排等) ----
   celery-beat:
     build:
-      context: ./backend
-      dockerfile: ../docker/Dockerfile
-    container_name: rag-celery-beat
-    command: celery -A app.core.celery_app beat --loglevel=info
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://rag_user:rag_dev_password@postgres:5432/rag_system
-      - REDIS_URL=redis://redis:6379/0
-      - CELERY_BROKER_URL=redis://redis:6379/1
-      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      <<: *app-build
+      target: worker
+    image: rag-py-backend:local
+    command: ["celery", "-A", "app.core.celery_app", "beat", "--loglevel=info", "--schedule", "/tmp/celerybeat-schedule"]
+    environment: *app-env
     depends_on:
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
+    healthcheck:
+      disable: true
     profiles:
       - full
 
 volumes:
   pg_data:
   redis_data:
-  rabbitmq_data:
+  app_data:
+  model_cache:

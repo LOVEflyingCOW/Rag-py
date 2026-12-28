@@ -1,36 +1,39 @@
 """FastAPI 依赖注入 — 鉴权 / 当前用户获取
 
 设计原则 (高并发优化):
-1. 默认 get_current_user 只解析 JWT, 不查数据库, 典型 <1ms
-2. 仅在需要实时 RBAC / 账户状态的场景使用 get_current_user_from_db
-3. 避免"每请求必查用户表"造成的连接池压力
-4. Token 黑名单检查走 Redis (异步, 精确)
+1. get_current_user 解析 JWT, 并查一次用户表: 账户停用 / 删除 / 降权要立刻生效, 所以
+   is_active / is_admin / roles 以数据库为准 (User.roles 是 selectin 加载, 不额外发查询)
+2. 权限 (resource:action) 按需查 user_roles: 只有受保护的接口才付这一次查询
+3. Token 黑名单检查走 Redis (异步, 精确)
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Optional
 
-from fastapi import Depends, HTTPException, status, Request
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy import select
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import get_db_dep
-from app.models.entities.user import User
 from app.core.security import (
-    extract_user_from_token,
     extract_user_from_token_async,
-    is_token_revoked,
     is_token_revoked_async,
 )
+from app.models.database import get_db_dep
+from app.models.entities.user import User
 
 
 security = HTTPBearer(auto_error=False)
 
 
 class CurrentUser:
-    """轻量级当前用户对象 (完全由 JWT 构造, 零 DB 查询)"""
+    """当前用户对象
+
+    先由 JWT 构造 (user_id / username / jti), 再由 get_current_user 用数据库里的实时状态覆盖
+    is_active / is_admin / roles —— 后三者不能信 JWT: 令牌签发之后账户可能被停用、降权,
+    而且 roles / admin 声明任何拿着 SECRET_KEY 的人都能随便写。
+    """
 
     __slots__ = ("user_id", "username", "roles", "jti", "is_admin", "is_active")
 
@@ -39,9 +42,18 @@ class CurrentUser:
         self.username = username
         self.roles = roles or []
         self.jti = jti
-        # JWT-only 模式下无法获知实时状态, 默认 True / 根据 roles 推断
-        self.is_admin = "admin" in self.roles
-        self.is_active = True
+        # 未经数据库核对的初值; 只表示「令牌里自称管理员」, 不能用来做权限判断
+        self.is_admin = False
+        self.is_active = False
+
+    def apply_db_state(self, user: User) -> None:
+        """用数据库里的账户状态覆盖 (每个请求都会调用一次)"""
+        self.is_active = bool(user.is_active)
+        self.is_admin = bool(user.is_admin)
+        roles = [role.name for role in (getattr(user, "roles", None) or []) if getattr(role, "name", None)]
+        if self.is_admin and "admin" not in roles:
+            roles.append("admin")
+        self.roles = roles
 
 
 async def _extract_from_credentials(
@@ -102,7 +114,7 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    current_user.is_active = bool(user.is_active)
+    current_user.apply_db_state(user)
     return current_user
 
 
@@ -111,7 +123,7 @@ async def get_current_user_optional(
     db: AsyncSession = Depends(get_db_dep),
 ) -> Optional[CurrentUser]:
     """可选登录 — 未登录或账户失效时返回 None。"""
-    if credentials is None or not credentials.scheme.lower() == "bearer":
+    if credentials is None or credentials.scheme.lower() != "bearer":
         return None
     try:
         token_user = await _extract_from_credentials(credentials)
@@ -123,7 +135,7 @@ async def get_current_user_optional(
     if user is None or not user.is_active:
         return None
 
-    token_user.is_active = bool(user.is_active)
+    token_user.apply_db_state(user)
     return token_user
 
 
@@ -157,7 +169,7 @@ async def get_current_user_from_db(
 async def get_current_admin(
     current_user: CurrentUser = Depends(get_current_user),
 ) -> CurrentUser:
-    """当前用户必须是管理员 (JWT 角色判定, 零 DB)"""
+    """当前用户必须是管理员 (users.is_admin, 来自数据库)"""
     if not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -169,85 +181,111 @@ async def get_current_admin(
 # ============================================================
 #  RBAC 细粒度权限依赖 (Require Permission)
 # ============================================================
-# 设计原则:
-# 1. Admin 无条件通过
-# 2. 用户显式拥有 resource:action 权限 → 通过
-# 3. 用户在 user_roles 表中没有任何角色行 (Legacy 用户) → 通过,
-#    继续走 Service 层所有权检查 (向后兼容历史数据)
-# 4. 有角色但缺少对应权限 → 403
-# 注意: 第 3 点仅在注册流程尚未走默认角色分配时触发；新用户注册时
-#       会由 _assign_default_role() 自动分配 editor 角色。
+# 设计原则 (默认拒绝):
+# 1. Admin (users.is_admin) 无条件通过
+# 2. 用户的角色 (user_roles) 里有一个拥有 resource:action 权限 → 通过
+# 3. 其它一律 403 —— 包括「一个角色都没有」的用户
+#
+# 以前第 3 条是反过来的: 没有任何角色的用户直接放行所有权限检查。结果是
+# 把一个用户的角色删光, 他的权限反而变大了 (比 viewer 还大)。
+#
+# 权限以数据库里的 user_roles 为准, 不看 JWT 里的 roles 声明 (令牌签发之后角色可能被改过)。
 # ============================================================
 
-def require_permission(resource: str, action: str):
-    """细粒度权限校验工厂。使用方法:
 
-        @router.post("")
-        async def create_kb(
-            user: CurrentUser = Depends(require_permission("kb", "create")),
-            ...
-        ):
-            ...
+async def user_has_permission(db: AsyncSession, user_id: int, is_admin: bool, resource: str, action: str) -> bool:
+    """用户是否拥有 resource:action 权限"""
+    if is_admin:
+        return True
+    row = (
+        await db.execute(
+            text(
+                "SELECT 1 FROM user_roles ur "
+                "JOIN role_permissions rp ON rp.role_id = ur.role_id "
+                "JOIN permissions p ON p.id = rp.permission_id "
+                "WHERE ur.user_id = :uid AND p.resource = :res AND p.action = :act LIMIT 1"
+            ),
+            {"uid": user_id, "res": resource, "act": action},
+        )
+    ).fetchone()
+    return row is not None
+
+
+def _permission_denied(resource: str, action: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="缺少 %s:%s 权限，请联系管理员" % (resource, action),
+    )
+
+
+def require_permission(resource: str, action: str):
+    """必须登录，且拥有 resource:action 权限。使用方法:
+
+    @router.post("")
+    async def create_kb(
+        user: CurrentUser = Depends(require_permission("kb", "create")),
+        ...
+    ):
+        ...
     """
+
     async def checker(
         current_user: CurrentUser = Depends(get_current_user),
         db: AsyncSession = Depends(get_db_dep),
     ) -> CurrentUser:
-        # 1. Admin 兜底 (JWT 角色判定)
-        if current_user.is_admin:
+        if await user_has_permission(db, current_user.user_id, current_user.is_admin, resource, action):
             return current_user
+        raise _permission_denied(resource, action)
 
-        # 2. Legacy 用户 (user_roles 中无任何记录) — 向后兼容
-        from sqlalchemy import text
-        has_any_role = (await db.execute(
-            text("SELECT 1 FROM user_roles WHERE user_id = :uid LIMIT 1"),
-            {"uid": current_user.user_id}
-        )).fetchone()
-        if not has_any_role:
-            # 没有角色分配的老用户：交由 Service 层所有权校验
+    return checker
+
+
+def optional_permission(resource: str, action: str):
+    """允许匿名 (返回 None); 登录了就必须有 resource:action 权限。
+
+    用于「公开知识库匿名可用、登录用户按权限」的接口 (问答、检索)。
+    没登录的请求在业务层按公开 / 私有判断能不能访问。
+    """
+
+    async def checker(
+        current_user: Optional[CurrentUser] = Depends(get_current_user_optional),
+        db: AsyncSession = Depends(get_db_dep),
+    ) -> Optional[CurrentUser]:
+        if current_user is None:
+            return None
+        if await user_has_permission(db, current_user.user_id, current_user.is_admin, resource, action):
             return current_user
-
-        # 3. 显式权限检查 (通过 roles → role_permissions → permissions)
-        role_names = [r for r in (current_user.roles or [])]
-        if role_names:
-            placeholders = ",".join([f":r{i}" for i in range(len(role_names))])
-            params = {f"r{i}": rn for i, rn in enumerate(role_names)}
-            params["res"] = resource
-            params["act"] = action
-            sql = (
-                "SELECT 1 FROM permissions p "
-                "JOIN role_permissions rp ON rp.permission_id = p.id "
-                "JOIN roles r ON r.id = rp.role_id "
-                f"WHERE r.name IN ({placeholders}) "
-                "  AND p.resource = :res AND p.action = :act LIMIT 1"
-            )
-            has = (await db.execute(text(sql), params)).fetchone()
-            if has:
-                return current_user
-
-        # 4. 不满足 — 403
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="缺少 %s:%s 权限，请联系管理员" % (resource, action),
-        )
+        raise _permission_denied(resource, action)
 
     return checker
 
 
 def require_any_role(*roles: str):
-    """要求用户拥有任一指定角色。
+    """要求用户拥有任一指定角色 (以数据库里的 user_roles 为准)。
 
     例: require_any_role("admin", "editor") → 管理员或编辑者可访问
     """
+
     async def checker(
         current_user: CurrentUser = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db_dep),
     ) -> CurrentUser:
         if current_user.is_admin and "admin" in roles:
             return current_user
-        user_roles_set = set(current_user.roles or [])
-        for r in roles:
-            if r in user_roles_set:
-                return current_user
+        placeholders = ",".join([f":r{i}" for i in range(len(roles))])
+        params: dict = {f"r{i}": role for i, role in enumerate(roles)}
+        params["uid"] = current_user.user_id
+        row = (
+            await db.execute(
+                text(
+                    f"SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id "
+                    f"WHERE ur.user_id = :uid AND r.name IN ({placeholders}) LIMIT 1"
+                ),
+                params,
+            )
+        ).fetchone()
+        if row:
+            return current_user
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="需要以下角色之一: %s" % ", ".join(roles),

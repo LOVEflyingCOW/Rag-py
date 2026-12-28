@@ -34,12 +34,11 @@
 
 from __future__ import annotations
 
-import sys
 import importlib
-from pathlib import Path
-from typing import Any, Dict
+import sys
 
-import pytest
+from pathlib import Path
+from typing import Dict
 
 
 TESTED_MODULES_CACHE: Dict[str, bool] = {}
@@ -65,6 +64,7 @@ def _load_from_module(module_dotted: str, registry, cfg: dict) -> None:
     注册规则：UserFactory → fixture 名 "user_factory"（CamelCase → snake_case + _factory 后缀保留）
     """
     import re
+
     mod = importlib.import_module(module_dotted)
 
     def camel_to_snake(name: str) -> str:
@@ -75,18 +75,17 @@ def _load_from_module(module_dotted: str, registry, cfg: dict) -> None:
     for attr_name in dir(mod):
         attr = getattr(mod, attr_name)
         # 过滤条件：是类 → 名字以 Factory 结尾 → 不是抽象 BaseAsyncFactory
-        if (
-            isinstance(attr, type)
-            and attr_name.endswith("Factory")
-            and attr.__name__ != "BaseAsyncFactory"
-        ):
+        if isinstance(attr, type) and attr_name.endswith("Factory") and attr.__name__ != "BaseAsyncFactory":
             fixture_name = camel_to_snake(attr_name)
+
             # 注册为 function scope fixture：直接返回 factory 类本身
             # 测试里调用 await xxx_factory.acreate(db_session, ...)
             def _make_factory_fixture(factory_cls):
                 async def _fixture():
                     return factory_cls
+
                 return _fixture
+
             registry.register(fixture_name, _make_factory_fixture(attr), scope="function")
 
 
@@ -94,15 +93,14 @@ def register_fixtures(registry, cfg: dict) -> None:
     _ensure_testplatform_syspath(cfg)
 
     # 1) 读项目配置，没配置就用 RAG-PY 默认
-    factories_module = _get(
-        cfg, "factories_module", "factories.ragpy_factories"
-    )
+    factories_module = _get(cfg, "factories_module", "factories.ragpy_factories")
 
     # 2) 尝试加载；失败时（新项目还没写 factories）给一个清晰的 SKIP 提示，不要炸 conftest
     try:
         _load_from_module(factories_module, registry, cfg)
     except ModuleNotFoundError as e:
         import warnings
+
         warnings.warn(
             f"[factory_plugin] factories_module={factories_module} 加载失败({e})，"
             f"factory fixtures 将不可用。如果是新项目，请在 test-platform/factories/ 下写工厂"
@@ -116,13 +114,16 @@ def register_fixtures(registry, cfg: dict) -> None:
         """默认固定 seed=42，跑失败了想复现就直接用这个 seed；
         装了 pytest-randomly 后它会 override 这个 fixture。"""
         import random
+
         from faker import Faker as _Faker
+
         seed = 42
         random.seed(seed)
         _fake = _Faker("zh_CN")
         _fake.seed_instance(seed)
         try:
             import numpy as np  # type: ignore
+
             np.random.seed(seed)
         except Exception:
             pass

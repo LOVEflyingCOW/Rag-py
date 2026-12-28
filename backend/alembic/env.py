@@ -4,6 +4,7 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 
+
 # this is the Alembic Config object
 config = context.config
 
@@ -12,18 +13,24 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # 导入项目的 Base 和 settings
-import sys
-import os
+import os  # noqa: E402  # 需先插入 sys.path 再导入 app
+import sys  # noqa: E402  # 需先插入 sys.path 再导入 app
+
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from app.models.database import Base
-from app.core.config import settings
+from app.core.config import settings  # noqa: E402  # 需先插入 sys.path 再导入 app
+from app.models.database import Base  # noqa: E402  # 需先插入 sys.path 再导入 app
 
-# 从 .env 获取同步数据库 URL
-config.set_main_option("sqlalchemy.url", settings.database_url_sync)
+
+# 从 .env 获取同步数据库 URL。调用方可以在 Config.attributes 里给 sqlalchemy_url_override
+# 把迁移指到别的库 (测试在临时库上跑迁移时用); 正常命令行调用不走这条。
+_url = config.attributes.get("sqlalchemy_url_override") or settings.database_url_sync
+config.set_main_option("sqlalchemy.url", _url.replace("%", "%%"))
 
 # 导入所有实体模型，确保 Alembic 能检测到
-import app.models.entities  # noqa: F401
+import app.models.entities  # noqa: F401, E402  # 需先插入 sys.path 再导入 app
+
 
 target_metadata = Base.metadata
 

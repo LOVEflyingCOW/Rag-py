@@ -4,14 +4,16 @@ Revision ID: f1a2c3d4e5f6
 Revises: d83ae09cb032
 Create Date: 2026-08-15 00:00:00.000000
 """
+
 from typing import Sequence, Union
 
-from alembic import op
 import sqlalchemy as sa
 
+from alembic import op
 
-revision: str = 'f1a2c3d4e5f6'
-down_revision: Union[str, None] = 'd83ae09cb032'
+
+revision: str = "f1a2c3d4e5f6"
+down_revision: Union[str, None] = "d83ae09cb032"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -46,23 +48,43 @@ DEFAULT_PERMISSIONS = [
 # 角色 -> 权限映射
 ROLE_PERMISSIONS = {
     "admin": [  # 管理员 — 全部 15 个权限
-        ("kb", "create"), ("kb", "read"), ("kb", "update"), ("kb", "delete"),
-        ("document", "create"), ("document", "read"), ("document", "update"), ("document", "delete"),
-        ("conversation", "create"), ("conversation", "read"), ("conversation", "delete"),
-        ("chat", "use"), ("retrieval", "use"),
-        ("user", "manage"), ("system", "admin"),
+        ("kb", "create"),
+        ("kb", "read"),
+        ("kb", "update"),
+        ("kb", "delete"),
+        ("document", "create"),
+        ("document", "read"),
+        ("document", "update"),
+        ("document", "delete"),
+        ("conversation", "create"),
+        ("conversation", "read"),
+        ("conversation", "delete"),
+        ("chat", "use"),
+        ("retrieval", "use"),
+        ("user", "manage"),
+        ("system", "admin"),
     ],
     "editor": [  # 编辑者 — 业务全权限，不含系统管理
-        ("kb", "create"), ("kb", "read"), ("kb", "update"), ("kb", "delete"),
-        ("document", "create"), ("document", "read"), ("document", "update"), ("document", "delete"),
-        ("conversation", "create"), ("conversation", "read"), ("conversation", "delete"),
-        ("chat", "use"), ("retrieval", "use"),
+        ("kb", "create"),
+        ("kb", "read"),
+        ("kb", "update"),
+        ("kb", "delete"),
+        ("document", "create"),
+        ("document", "read"),
+        ("document", "update"),
+        ("document", "delete"),
+        ("conversation", "create"),
+        ("conversation", "read"),
+        ("conversation", "delete"),
+        ("chat", "use"),
+        ("retrieval", "use"),
     ],
     "viewer": [  # 观察者 — 只读 + 问答
         ("kb", "read"),
         ("document", "read"),
         ("conversation", "read"),
-        ("chat", "use"), ("retrieval", "use"),
+        ("chat", "use"),
+        ("retrieval", "use"),
     ],
 }
 
@@ -82,7 +104,7 @@ def upgrade() -> None:
         )
 
     # ---- 2. 权限 ----
-    for (res, act, desc) in DEFAULT_PERMISSIONS:
+    for res, act, desc in DEFAULT_PERMISSIONS:
         conn.execute(
             sa.text(
                 "INSERT INTO permissions (resource, action, description) "
@@ -94,7 +116,7 @@ def upgrade() -> None:
 
     # ---- 3. 角色 <-> 权限 关联 ----
     for role_name, perms in ROLE_PERMISSIONS.items():
-        for (res, act) in perms:
+        for res, act in perms:
             conn.execute(
                 sa.text(
                     "INSERT INTO role_permissions (role_id, permission_id) "

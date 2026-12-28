@@ -1,0 +1,95 @@
+<section class="chapter">
+  <h2>第 2 章 入库: 从一份文档到可检索的向量</h2>
+  <p>RAG 的第一步是把「人看的文档」变成「机器能比较的东西」。这个项目的入库链路是:
+  <b>解析 → 分块 → 向量化 → 存进数据库</b>, 每一步失败都记在文档上。</p>
+
+  <h3>2.1 入口: 一段文本怎么进来</h3>
+  {{code:backend/app/services/document_service.py|start=    async def ingest_text(|lines=24|title=DocumentService.ingest_text}}
+  <p>注意最后那行: 小文档 (不超过 <code>UPLOAD_INLINE_MAX_BYTES</code>, 默认 512 KB) 在<em>线程池</em>里当场处理, 大的才交给 Celery。
+  为什么是线程池? 因为分块和向量化是 CPU 密集的同步代码, 直接在 <code>async</code> 函数里跑会把整个事件循环卡住
+  (缺陷清单里的 D16 就是这个: 一次上传让所有人的请求都排队)。</p>
+
+  <h3>2.2 夽理流程: 任何失败都落在文档上</h3>
+  {{code:backend/app/services/ingestion.py|start=        size = chunk_size if chunk_size else|end=        return IngestResult(STATUS_PROCESSED, len(chunks))|title=ingestion.process_document 的核心}}
+  <p>几个设计点:</p>
+  <ul>
+    <li><b>分块大小取知识库自己的配置</b> (<code>kb.chunk_size</code> / <code>kb.chunk_overlap</code>), 请求里显式传了就用请求的。策略是全局的 (<code>CHUNKING_STRATEGY</code>)。</li>
+    <li><b>embedding 对齐</b> (<code>align_kb_embedding</code>) 放在最前面: 这个库的向量是不是当前 embedding 算的? 不是就先清掉 (第 2.5 节)。</li>
+    <li><b>先整体替换, 再更新计数</b>: <code>_replace_chunks</code> 删掉旧 chunk 再写新的; 计数 (<code>recompute_kb_counters</code>) 按实际数据重算, 不是加减维护 —— 加减维护出过错就对不上了。</li>
+    <li>失败分两类: 预期内 (解析不了、维度不匹配、embedding 不可用) 直接把原因给用户看; 其它记堆栈。<b>都不会向外抛</b>, 调用方拿到的永远是 <code>IngestResult</code>。</li>
+  </ul>
+
+  <div class="pit">入库时 <b>flush 失败</b>之后, 会话里的对象处于「过期」状态。原来的失败处理里有一句日志写了 <code>doc.id</code> ——
+  只是读一个属性, 却触发了 SQLAlchemy 的刷新, 抛出 <code>PendingRollbackError</code>, 把真正的原因 (比如「维度不对」) 盖掉了,
+  异常还漏到了调用方。这个问题只在 PostgreSQL 上稳定复现 (SQLite 的列没有固定维度, 根本到不了那一步), 是在 PostgreSQL 上跑全量测试时暴露的。
+  修法: 失败处理函数只收 <code>doc_id</code> (一个普通的 int), 回滚之前不碰任何 ORM 对象。
+  回归测试: <code>tests/integration/test_embedding_signature.py::TestFailuresLandOnTheDocument</code>。</div>
+
+  <h3>2.3 分块: 为什么切, 怎么切</h3>
+  <p>大模型一次能读的字数有限, 检索时也不希望把一整本手册都丢进去, 所以要切成块。切得好不好直接决定检索质量:
+  太大 → 一块里混了几个主题, 向量「平均」掉了; 太小 → 上下文不够, 模型看不懂。</p>
+  {{code:backend/app/processors/document/chunker_factory.py|start=    def _recursive_split(|end=        return result|title=递归分块: 先按段落, 再按句子, 再按字符}}
+  <p>这段代码很值得逐行看, 它体现了「递归下降」的思路: 文本比 <code>chunk_size</code> 短就直接返回; 否则用最大的分隔符 (段落) 切,
+  哪一段还太长就换更小的分隔符 (句子) 再切, 直到字符级。<code>_split_keeping_separators</code> 把分隔符<em>留在前一块的末尾</em> ——
+  以前用 <code>split</code> 会把每个块边界上的句号、换行丢掉。</p>
+  <p>四种策略: <code>paragraph</code> (默认, 按段落 → 句子切再合并)、<code>recursive</code> (上面这个)、<code>markdown</code> (按标题层级)、
+  <code>semantic</code> (按语义边界, 需要模型, 没装会退回 recursive)。<b>选哪个?</b> 规则类文档 (制度、FAQ) 用默认就够了;
+  技术文档是 Markdown 写的, 用 <code>markdown</code> 能让「一个标题一块」, 标题还记在 chunk 的 metadata 里。</p>
+
+  <div class="pit">Markdown 分块器会给每块附上 <code>{"strategy": "markdown", "heading": "退款政策", "heading_level": 1}</code>,
+  但入库时 <code>_replace_chunks</code> 写死了 <code>metadata_=""</code> —— 分块器的信息在落库那一步被丢掉了。
+  写「分块参数生效」的测试、从数据库里把 chunk 读回来量的时候才发现。修法就是把 <code>chunk["metadata"]</code> 序列化成 JSON 存进去。</div>
+
+  <h3>2.4 向量化: 把文字变成能比较的数字</h3>
+  <p>embedding 就是一个函数: 文本 → 固定长度的数字列表 (向量)。语义相近的文本, 向量的夹角小 (余弦相似度接近 1)。
+  项目里有三种实现, 由 <code>EMBEDDING_PROVIDER</code> 选择。先看最简单、也最诚实的一种 —— <b>字面哈希</b>:</p>
+  {{code:backend/app/processors/embedding/embedding_service.py|start=    def _encode_fast(|end=        return vectors|title=HashEmbeddingProvider: 字符 3-gram 哈希}}
+  <p>它的逻辑是: 文本清洗后, 每个连续 3 个字符 (<code>clean[i : i + 3]</code>) 做一次 SHA-256, 用哈希值决定「往哪一维上加 +1 还是 -1」,
+  最后整体归一化 (L2 norm = 1)。效果是<b>字面上重合越多的文本越相似</b>。它做不到的是: 「怎么付款」和「支持哪些支付方式」在它看来毫无关系 ——
+  它没有语义。</p>
+  <div class="why">既然没有语义, 为什么还留着它? 因为它<b>不联网、不装模型、结果确定</b>: 900 多条测试必须在任何机器上几秒钟跑完,
+  CI 里也不能下载模型。所以它的定位被明确写成「开发和测试用」, 生产环境以它启动会被拒绝 (第 6.4 节)。
+  这一步 (给占位实现一个诚实的名字、并在启动时提醒) 是整条质量改进的起点: 以前它叫 <code>local_numpy</code>, 被当成正式实现在用。</div>
+
+  <p>真正认识语义的是本地模型 <code>bge-small-zh-v1.5</code> (sentence-transformers 在进程内加载):</p>
+  {{code:backend/app/processors/embedding/embedding_service.py|start=    def _encode(self, texts|end=        return self._post_process(vectors)|title=SentenceTransformerEmbeddingProvider._encode}}
+  <p>两个细节: <b>问题 (query) 和文档 (passage) 分开编码</b> —— BGE 这一系列模型规定问题前面要加一句检索指令, 文档不加;
+  <b>推理放在锁里</b> —— 几个线程抢着用同一个模型只会更慢。指令是按模型名猜的 (<code>default_query_instruction</code>),
+  模型自带配置里有就用模型自己的, 配置里也可以用 <code>EMBEDDING_QUERY_INSTRUCTION</code> 写死。</p>
+  {{code:backend/app/processors/embedding/embedding_service.py|start=def default_query_instruction(|end=        return BGE_EN_QUERY_INSTRUCTION|title=按模型名决定问题的检索指令}}
+  <p>实测 (bge-small-zh-v1.5, 评估集): 加了指令之后命中项和第二名的分差从约 0.1 拉大到约 0.2, 无关问题的最高分从 0.53 降到 0.44 ——
+  区分度明显变好, 所以相关性下限才能定得更准。</p>
+
+  <h3>2.5 存储: 向量和 chunk 在同一行</h3>
+  {{code:backend/app/models/entities/document.py|start=class DocumentChunk(Base)|end=    created_at = Column|title=chunks 表: embedding 是其中一列}}
+  <p>PostgreSQL 上 <code>embedding</code> 是 <code>vector(384)</code> (pgvector, 带 HNSW 索引); SQLite 上是 JSON 文本 (测试和本地开发用, 在内存里算)。
+  <b>为什么不用专门的向量数据库?</b> 因为向量是 chunk 的派生数据, 放在同一行, 删除文档就是删除向量, 一个事务, 不存在两边不一致 (第 13 章)。</p>
+
+  <h3>2.6 换了 embedding 怎么办: 指纹</h3>
+  <p>不同模型算出来的向量互相不可比。新旧向量混在一个库里, 检索出来的是噪声。所以每个 embedding 有一个<em>指纹</em>
+  (<code>hash/-/384</code>、<code>local_model/BAAI/bge-small-zh-v1.5</code>、<code>remote_api/bge-m3</code>), 知识库把它记在
+  <code>embedding_model</code> 列上。入库和检索前都核对一次:</p>
+  {{code:backend/app/services/vector_index.py|start=def embedding_stale(|end=    return recorded != current_signature, False|title=指纹对不上就要作废: 纯函数, 两条路共用}}
+  {{code:backend/app/services/vector_index.py|start=    async def align_embedding(|end=        return stale|title=检索路径的对齐: VectorIndex.align_embedding}}
+  <p>规则: 指纹不同 → 旧向量清空, 下一步按当前 embedding 重算。旧版本存的是占位名字 (<code>default</code> 等), 那时的向量只可能是字面哈希算的:
+  现在还是哈希就只比维度, 换成了别的 embedding 一律过期。<code>populate_existing=True</code> 让每次都从数据库读最新的指纹
+  (见下面的坑)。</p>
+
+  <div class="pit"><b>并发请求共用会话时, 每次检索都去写指纹。</b>测试平台里 <code>api_client</code> 把所有请求的数据库依赖覆盖成同一个会话。
+  测试里的知识库对象是入库前加载的, 指纹还是 <code>default</code>; 入库在另一个线程、另一个会话里把指纹写成了 <code>hash/-/384</code>,
+  但测试会话里的那个对象没人刷新。于是 <code>db.get()</code> 直接返回内存里的旧对象 (不发 SQL), 每个并发请求都认为指纹不对、都去 <code>commit()</code>,
+  同一个会话被并发提交 → <code>IllegalStateChangeError</code>。修法: <code>db.get(..., populate_existing=True)</code>, 每次都读库。
+  这个问题在真实部署里不会出现 (每个请求一个新会话), 但修法在任何时候都更正确。</div>
+
+  <div class="pit"><b>PostgreSQL 的向量列维度是固定的。</b><code>vector(384)</code> 写不进 256 维的向量, 数据库直接拒绝。所以「换了维度的模型」在 PostgreSQL 上
+  要先改列 (<code>python -m app.cli reindex --dim N</code>), 这一点写进了报错信息、运维手册和一条只在 PostgreSQL 上跑的测试里。
+  本地用 SQLite 永远碰不到这个问题 —— 这就是为什么 CI 要在 PostgreSQL 上再跑一遍 (第 9 章)。</div>
+
+  <h3>2.7 老数据: 没有向量的 chunk 第一次检索时补算</h3>
+  {{code:backend/app/services/vector_index.py|start=    async def ensure_indexed(|end=        return total|title=ensure_indexed: 缺的补上, 多的 (过期) 清掉}}
+  <p>这样升级版本、换模型都不需要停机重建: 第一次有人检索那个库的时候顺手做完。</p>
+
+  <div class="try">把 <code>backend/.env</code> 里的 <code>EMBEDDING_PROVIDER</code> 改成 <code>local_model</code> (先
+  <code>pip install -r backend/requirements-ml.txt</code>), 重启, 对之前用哈希向量建的知识库提问。日志里会出现
+  「kb N: embedding 换了 (hash/-/384 -> local_model/...), 清掉 N 条旧向量」—— 这就是 2.6 节的机制在工作。</div>
+</section>

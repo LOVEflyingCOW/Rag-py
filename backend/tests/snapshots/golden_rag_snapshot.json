@@ -1,234 +1,241 @@
 {
   "meta": {
-    "version": "1.0",
-    "hash": "7275ceb905992fe1",
-    "tool": "snapshot_utils.save_snapshot",
-    "note": "Golden Set RAG snapshot. 用 --update-golden-snapshots 重新生成。",
-    "embedding_provider": "MockEmbeddingProvider",
-    "embedding_dim": 384,
-    "embedding_seed": 42,
-    "llm_provider": "MockLLMProvider",
-    "rag_top_k": 3,
-    "rag_min_score": 0.0,
+    "chunk_count": 6,
     "document_count": 6,
-    "query_count": 8
+    "embedding_dim": 384,
+    "embedding_provider": "hash",
+    "ingestion": {
+      "chunk_overlap": 50,
+      "chunk_size": 500,
+      "chunking_strategy": "paragraph"
+    },
+    "llm_provider": "mock",
+    "max_context_chars": 3000,
+    "note": "Golden Set RAG snapshot（chunks.embedding + RetrievalService + RAGPipeline / Mock LLM）。改动是预期的就用 pytest tests/golden --update-golden-snapshots 重新生成。",
+    "query_count": 8,
+    "retrieval": {
+      "min_keyword_coverage": 0.5,
+      "min_score": 0.35,
+      "mode": "hybrid (vector + BM25, RRF fusion)",
+      "top_k": 3
+    },
+    "version": "2.1"
   },
-  "results": [
-    {
-      "query": "Celery任务队列如何分组",
-      "answer": "根据知识库中的信息：\nCelery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/Rabbit... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "celery_async.txt",
-          "score": 0.667151,
-          "content_preview": "Celery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/RabbitMQ）、Worker（任务执行者）、Beat（定时调度器）、Backend（结果"
-        },
-        {
-          "filename": "rag_intro.txt",
-          "score": 0.653292,
-          "content_preview": "RAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知识库中检索相关文档片段，再将检索到的上下文与原始问题一起送入大语言模型（LLM）"
-        },
-        {
-          "filename": "redis_cache.txt",
-          "score": 0.639742,
-          "content_preview": "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Asi"
-        }
-      ],
+  "queries": {
+    "Celery任务队列如何分组": {
+      "answer": {
+        "filenames": [
+          "celery_async.txt"
+        ],
+        "model": "mock-llm",
+        "refused": false,
+        "text": "根据知识库中的信息：\nCelery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/Rabbit... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）"
+      },
       "description": "中文直接命中-Celery异步",
-      "expected_top_filename": "celery_async.txt"
-    },
-    {
-      "query": "RAG如何解决大模型幻觉问题",
-      "answer": "根据知识库中的信息：\nRAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "fastapi_perf.txt",
-          "score": 0.624279,
-          "content_preview": "FastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSession 替代同步 Session；3) 连接池配置 pool_size + m"
-        },
-        {
-          "filename": "rag_intro.txt",
-          "score": 0.644767,
-          "content_preview": "RAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知识库中检索相关文档片段，再将检索到的上下文与原始问题一起送入大语言模型（LLM）"
-        },
-        {
-          "filename": "redis_cache.txt",
-          "score": 0.622527,
-          "content_preview": "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Asi"
-        }
+      "expected": [
+        "celery_async.txt"
       ],
+      "expected_hit": [
+        "celery_async.txt"
+      ],
+      "expected_missed": [],
+      "first_expected_rank": 1,
+      "hits": [
+        {
+          "bm25_score": 1.0,
+          "filename": "celery_async.txt",
+          "final_score": 1.0,
+          "keyword_score": 0.777778,
+          "rank": 1,
+          "vector_score": 0.1757
+        }
+      ]
+    },
+    "RAG如何解决大模型幻觉问题": {
+      "answer": {
+        "filenames": [
+          "rag_intro.txt"
+        ],
+        "model": "mock-llm",
+        "refused": false,
+        "text": "根据知识库中的信息：\nRAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）"
+      },
       "description": "中文语义-RAG幻觉",
-      "expected_top_filename": "rag_intro.txt"
-    },
-    {
-      "query": "Redis缓存穿透怎么解决",
-      "answer": "根据知识库中的信息：\nRedis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷... [来源 #1]\nFastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSes... [来源 #2]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "celery_async.txt",
-          "score": 0.639684,
-          "content_preview": "Celery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/RabbitMQ）、Worker（任务执行者）、Beat（定时调度器）、Backend（结果"
-        },
-        {
-          "filename": "fastapi_perf.txt",
-          "score": 0.640022,
-          "content_preview": "FastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSession 替代同步 Session；3) 连接池配置 pool_size + m"
-        },
-        {
-          "filename": "redis_cache.txt",
-          "score": 0.666136,
-          "content_preview": "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Asi"
-        }
+      "expected": [
+        "rag_intro.txt"
       ],
+      "expected_hit": [
+        "rag_intro.txt"
+      ],
+      "expected_missed": [],
+      "first_expected_rank": 1,
+      "hits": [
+        {
+          "bm25_score": 1.0,
+          "filename": "rag_intro.txt",
+          "final_score": 1.0,
+          "keyword_score": 0.833333,
+          "rank": 1,
+          "vector_score": 0.1086
+        }
+      ]
+    },
+    "Redis缓存穿透怎么解决": {
+      "answer": {
+        "filenames": [
+          "redis_cache.txt"
+        ],
+        "model": "mock-llm",
+        "refused": false,
+        "text": "根据知识库中的信息：\nRedis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）"
+      },
       "description": "中文直接命中-Redis缓存",
-      "expected_top_filename": "redis_cache.txt"
-    },
-    {
-      "query": "embedding model selection for chinese",
-      "answer": "根据知识库中的信息：\nFastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSes... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "fastapi_perf.txt",
-          "score": 0.721555,
-          "content_preview": "FastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSession 替代同步 Session；3) 连接池配置 pool_size + m"
-        },
-        {
-          "filename": "rag_intro.txt",
-          "score": 0.704745,
-          "content_preview": "RAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知识库中检索相关文档片段，再将检索到的上下文与原始问题一起送入大语言模型（LLM）"
-        },
-        {
-          "filename": "redis_cache.txt",
-          "score": 0.71543,
-          "content_preview": "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Asi"
-        }
+      "expected": [
+        "redis_cache.txt"
       ],
+      "expected_hit": [
+        "redis_cache.txt"
+      ],
+      "expected_missed": [],
+      "first_expected_rank": 1,
+      "hits": [
+        {
+          "bm25_score": 1.0,
+          "filename": "redis_cache.txt",
+          "final_score": 1.0,
+          "keyword_score": 0.777778,
+          "rank": 1,
+          "vector_score": 0.1225
+        }
+      ]
+    },
+    "embedding model selection for chinese": {
+      "answer": {
+        "filenames": [],
+        "model": "hallucination-filter",
+        "refused": true,
+        "text": "很抱歉，在知识库中未能检索到足够的相关信息来回答您的问题。"
+      },
       "description": "英文模糊查询-不强制top1",
-      "expected_top_filename": null
+      "expected": [],
+      "expected_hit": [],
+      "expected_missed": [],
+      "first_expected_rank": null,
+      "hits": []
     },
-    {
-      "query": "什么是RAG系统",
-      "answer": "根据知识库中的信息：\nRAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "celery_async.txt",
-          "score": 0.622413,
-          "content_preview": "Celery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/RabbitMQ）、Worker（任务执行者）、Beat（定时调度器）、Backend（结果"
-        },
-        {
-          "filename": "rag_intro.txt",
-          "score": 0.632725,
-          "content_preview": "RAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知识库中检索相关文档片段，再将检索到的上下文与原始问题一起送入大语言模型（LLM）"
-        },
-        {
-          "filename": "redis_cache.txt",
-          "score": 0.613223,
-          "content_preview": "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Asi"
-        }
-      ],
+    "什么是RAG系统": {
+      "answer": {
+        "filenames": [
+          "rag_intro.txt"
+        ],
+        "model": "mock-llm",
+        "refused": false,
+        "text": "根据知识库中的信息：\nRAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）"
+      },
       "description": "中文直接命中-RAG介绍",
-      "expected_top_filename": "rag_intro.txt"
-    },
-    {
-      "query": "向量检索和相似度计算",
-      "answer": "很抱歉，在知识库中未能检索到足够的相关信息来回答您的问题。\n（提示：当前为 Mock 模式——本回答由本地规则引擎生成，不依赖外部 LLM API。配置 LLM API Key 后可获得更高质量的回答）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
+      "expected": [
+        "rag_intro.txt"
+      ],
+      "expected_hit": [
+        "rag_intro.txt"
+      ],
+      "expected_missed": [],
+      "first_expected_rank": 1,
+      "hits": [
         {
+          "bm25_score": 1.0,
           "filename": "rag_intro.txt",
-          "score": 0.61192,
-          "content_preview": "RAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知识库中检索相关文档片段，再将检索到的上下文与原始问题一起送入大语言模型（LLM）"
-        },
-        {
-          "filename": "redis_cache.txt",
-          "score": 0.619972,
-          "content_preview": "Redis 缓存常见问题与解决方案：缓存穿透（查询不存在的 key）→ 用布隆过滤器或缓存空值；缓存击穿（热点 key 过期）→ 用互斥锁或永不过期 + 异步刷新；缓存雪崩（大量 key 同时过期）→ 过期时间加随机抖动；Cache-Asi"
-        },
-        {
-          "filename": "vector_db.txt",
-          "score": 0.665928,
-          "content_preview": "向量数据库是专门存储和检索高维向量的数据库系统。常见向量数据库有 FAISS、Milvus、Chroma、pgvector、Qdrant 等。向量检索的核心是相似度计算，主要方法包括余弦相似度、内积、L2 距离。为了加速检索，向量数据库通常"
+          "final_score": 1.0,
+          "keyword_score": 0.5,
+          "rank": 1,
+          "vector_score": 0.1963
         }
-      ],
+      ]
+    },
+    "向量检索和相似度计算": {
+      "answer": {
+        "filenames": [
+          "rag_intro.txt",
+          "vector_db.txt"
+        ],
+        "model": "mock-llm",
+        "refused": false,
+        "text": "根据知识库中的信息：\n向量数据库是专门存储和检索高维向量的数据库系统。常见向量数据库有 FAISS、Milvus、Chroma、pgvector、Qdrant 等。向量检索的核心是相... [来源 #2]\nRAG（Retrieval-Augmented Generation，检索增强生成）是一种结合检索和生成的技术架构。RAG 系统的核心流程是：用户提问后，先从知... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）"
+      },
       "description": "中文直接命中-向量数据库",
-      "expected_top_filename": "vector_db.txt"
-    },
-    {
-      "query": "如何优化FastAPI的响应速度",
-      "answer": "根据知识库中的信息：\nFastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSes... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "celery_async.txt",
-          "score": 0.630172,
-          "content_preview": "Celery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/RabbitMQ）、Worker（任务执行者）、Beat（定时调度器）、Backend（结果"
-        },
-        {
-          "filename": "fastapi_perf.txt",
-          "score": 0.647899,
-          "content_preview": "FastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSession 替代同步 Session；3) 连接池配置 pool_size + m"
-        },
-        {
-          "filename": "test_pyramid.txt",
-          "score": 0.634349,
-          "content_preview": "Test Pyramid（测试金字塔）是测试分层架构的经典模型：底层是大量快速的单元测试（Unit Tests），覆盖单个函数/类的逻辑；中间是适量的集成测试（Integration Tests），覆盖多模块协作；顶层是少量端到端测试（E2"
-        }
+      "expected": [
+        "vector_db.txt"
       ],
+      "expected_hit": [
+        "vector_db.txt"
+      ],
+      "expected_missed": [],
+      "first_expected_rank": 2,
+      "hits": [
+        {
+          "bm25_score": 0.562631,
+          "filename": "rag_intro.txt",
+          "final_score": 0.991935,
+          "keyword_score": 0.8,
+          "rank": 1,
+          "vector_score": 0.0971
+        },
+        {
+          "bm25_score": 1.0,
+          "filename": "vector_db.txt",
+          "final_score": 0.991935,
+          "keyword_score": 0.9,
+          "rank": 2,
+          "vector_score": 0.069
+        }
+      ]
+    },
+    "如何优化FastAPI的响应速度": {
+      "answer": {
+        "filenames": [],
+        "model": "hallucination-filter",
+        "refused": true,
+        "text": "很抱歉，在知识库中未能检索到足够的相关信息来回答您的问题。"
+      },
       "description": "中文直接命中-FastAPI性能",
-      "expected_top_filename": "fastapi_perf.txt"
-    },
-    {
-      "query": "测试金字塔的分层比例",
-      "answer": "很抱歉，在知识库中未能检索到足够的相关信息来回答您的问题。\n（提示：当前为 Mock 模式——本回答由本地规则引擎生成，不依赖外部 LLM API。配置 LLM API Key 后可获得更高质量的回答）",
-      "model": "mock-llm",
-      "provider": "mock",
-      "success": true,
-      "error": null,
-      "retrieved_chunks": [
-        {
-          "filename": "celery_async.txt",
-          "score": 0.633556,
-          "content_preview": "Celery 是 Python 的分布式任务队列框架，常用于异步任务和定时任务。Celery 的核心组件：Broker（消息中间件，如 Redis/RabbitMQ）、Worker（任务执行者）、Beat（定时调度器）、Backend（结果"
-        },
-        {
-          "filename": "fastapi_perf.txt",
-          "score": 0.629895,
-          "content_preview": "FastAPI 性能优化技巧：1) 使用 async def 而非 def 处理 IO 密集型路由；2) 用 SQLAlchemy 2.0 的 AsyncSession 替代同步 Session；3) 连接池配置 pool_size + m"
-        },
-        {
-          "filename": "test_pyramid.txt",
-          "score": 0.617747,
-          "content_preview": "Test Pyramid（测试金字塔）是测试分层架构的经典模型：底层是大量快速的单元测试（Unit Tests），覆盖单个函数/类的逻辑；中间是适量的集成测试（Integration Tests），覆盖多模块协作；顶层是少量端到端测试（E2"
-        }
+      "expected": [
+        "fastapi_perf.txt"
       ],
+      "expected_hit": [],
+      "expected_missed": [
+        "fastapi_perf.txt"
+      ],
+      "first_expected_rank": null,
+      "hits": []
+    },
+    "测试金字塔的分层比例": {
+      "answer": {
+        "filenames": [
+          "test_pyramid.txt"
+        ],
+        "model": "mock-llm",
+        "refused": false,
+        "text": "根据知识库中的信息：\nTest Pyramid（测试金字塔）是测试分层架构的经典模型：底层是大量快速的单元测试（Unit Tests），覆盖单个函数/类的逻辑；中间是适量的集成测试（... [来源 #1]\n\n（Mock 模式回答——实际环境请配置 LLM API Key 以获得更自然的问答体验）"
+      },
       "description": "中文直接命中-测试金字塔",
-      "expected_top_filename": "test_pyramid.txt"
+      "expected": [
+        "test_pyramid.txt"
+      ],
+      "expected_hit": [
+        "test_pyramid.txt"
+      ],
+      "expected_missed": [],
+      "first_expected_rank": 1,
+      "hits": [
+        {
+          "bm25_score": 1.0,
+          "filename": "test_pyramid.txt",
+          "final_score": 1.0,
+          "keyword_score": 0.8,
+          "rank": 1,
+          "vector_score": 0.1403
+        }
+      ]
     }
-  ]
+  }
 }

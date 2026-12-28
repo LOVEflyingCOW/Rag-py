@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+
 from typing import Any, Dict, Optional
 
 from fastapi import Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -59,13 +62,11 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 
     if isinstance(exc, RAGBaseException):
         logger.warning("Business error: %s - %s", exc.code, exc.message)
+        # 项目锁定 pydantic 1.x, 这里必须是 .dict(); 以前写的是 .model_dump() (pydantic 2 的接口),
+        # 在处理器里抛 AttributeError, 结果所有业务异常都对客户端表现成 500
         return JSONResponse(
             status_code=exc.code,
-            content=ErrorResponse(
-                code=exc.code,
-                message=exc.message,
-                details=exc.details
-            ).model_dump()
+            content=ErrorResponse(code=exc.code, message=exc.message, details=exc.details).dict(),
         )
 
     logger.exception("Unhandled exception: %s", str(exc))
@@ -74,8 +75,9 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
         content=ErrorResponse(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             message="Internal server error",
-            details={"error": str(exc)} if False else {}
-        ).dict()
+            # 不把异常原文返回给客户端 (可能带 SQL、路径、密钥片段); 需要时看服务端日志
+            details={},
+        ).dict(),
     )
 
 
@@ -83,15 +85,10 @@ async def validation_exception_handler(request: Request, exc: Exception) -> JSON
     """FastAPI 参数验证异常处理器"""
     message = "Request validation failed"
     details = {}
-    try:
-        details = {"errors": exc.errors()}
-    except Exception:
-        pass
+    with contextlib.suppress(Exception):
+        # errors() 的 ctx 里可能带着异常对象, 直接放进 JSONResponse 会序列化失败变成 500
+        details = {"errors": jsonable_encoder(exc.errors())}
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-        content=ErrorResponse(
-            code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            message=message,
-            details=details
-        ).dict()
+        content=ErrorResponse(code=status.HTTP_422_UNPROCESSABLE_ENTITY, message=message, details=details).dict(),
     )

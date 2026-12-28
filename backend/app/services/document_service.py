@@ -1,30 +1,46 @@
 """Document Service - 文档业务服务
 
-整合 DocumentProcessor + EmbeddingService + VectorStoreManager
-处理上传、分块、向量化、索引、搜索的完整业务流程。
+上传、分块、向量化、检索、删除的业务流程。实际的入库逻辑在 app.services.ingestion
+(同步实现, 这里通过线程调用), Celery 任务用的是同一份逻辑。
+
+删除: chunk 行带着向量一起删掉。向量只存在 chunks 表里, 所以不存在「文档删了还能搜到」的情况。
 """
+
 from __future__ import annotations
 
-import os
-import time
-import uuid
-from datetime import datetime
-from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+import asyncio
 
-from sqlalchemy import select, delete, func
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.entities.document import Document, DocumentChunk as Chunk
+from app.core.logging import logger
+from app.core.task_dispatch import dispatch, workers_alive
+from app.models.entities.document import Document
+from app.models.entities.document import DocumentChunk as Chunk
 from app.models.entities.knowledge_base import KnowledgeBase
-from app.processors import (
-    DocumentProcessor,
-    EmbeddingService,
-    VectorStoreManager,
-    SUPPORTED_EXTENSIONS,
-)
+from app.processors import DocumentProcessor
+from app.processors.embedding.embedding_service import get_embedding_service
+from app.services import ingestion
 from app.services.access import kb_readable, requires_kb_owner_or_admin
+from app.services.retrieval_service import RetrievalService
+from app.services.vector_index import invalidate_kb
+
+
+class UnsupportedDocumentError(ValueError):
+    """文件类型不支持 (带用户可读的原因)"""
+
+
+def _forget_cached_index(kb_id: Optional[int]) -> None:
+    if kb_id is None:
+        return
+    invalidate_kb(kb_id)
+    from app.services.retrieval_service import _keyword_cache
+
+    _keyword_cache.pop(kb_id, None)
 
 
 class DocumentService:
@@ -33,11 +49,9 @@ class DocumentService:
     def __init__(self, db: AsyncSession):
         self.db = db
         self._processor: Optional[DocumentProcessor] = None
-        self._embedding: Optional[EmbeddingService] = None
-        self._vector_manager: Optional[VectorStoreManager] = None
 
     # ============================================================
-    # 依赖的处理器（懒加载）
+    # 依赖的处理器
     # ============================================================
     @property
     def processor(self) -> DocumentProcessor:
@@ -46,98 +60,109 @@ class DocumentService:
         return self._processor
 
     @property
-    def embedding(self) -> EmbeddingService:
-        if self._embedding is None:
-            self._embedding = EmbeddingService.from_settings(settings)
-        return self._embedding
+    def embedding(self):
+        return get_embedding_service()
 
     @property
-    def vector_manager(self) -> VectorStoreManager:
-        if self._vector_manager is None:
-            self._vector_manager = VectorStoreManager(
-                base_dir=settings.VECTOR_STORE_DIR,
-                default_dim=self.embedding.dim,
-            )
-        return self._vector_manager
+    def ASYNC_THRESHOLD(self) -> int:
+        """超过这个大小的文件交给 Celery; 否则当场处理"""
+        return settings.UPLOAD_INLINE_MAX_BYTES
 
     # ============================================================
-    # 权限检查
+    #  权限检查
     # ============================================================
     async def _check_kb_owner(self, kb_id: int, user_id: int, is_admin: bool = False) -> Optional[KnowledgeBase]:
-        """检查用户是否为知识库所有者或管理员"""
         return await requires_kb_owner_or_admin(self.db, kb_id, user_id=user_id, is_admin=is_admin)
 
     async def _check_document_owner(self, doc_id: int, user_id: int, is_admin: bool = False) -> Optional[Document]:
-        result = await self.db.execute(
-            select(Document).where(Document.id == doc_id)
-        )
-        doc = result.scalars().first()
+        doc = await self.db.get(Document, doc_id)
         if doc is None:
             return None
-        # 通过知识库检查权限
-        kb = await requires_kb_owner_or_admin(
-            self.db, doc.knowledge_base_id, user_id=user_id, is_admin=is_admin
-        )
+        kb = await requires_kb_owner_or_admin(self.db, doc.knowledge_base_id, user_id=user_id, is_admin=is_admin)
         return doc if kb else None
 
     # ============================================================
-    # 文件上传
+    #  处理 (在线程里跑同步逻辑)
     # ============================================================
+    @staticmethod
+    def _process_inline(doc_id: int, chunk_size: Optional[int], chunk_overlap: Optional[int]):
+        """用同步引擎另开会话处理文档。必须在独立线程里调用 (它是同步的)。"""
+        from app.models.database import SessionLocal
 
-    # 异步处理阈值: 文件大于此值时走 Celery 异步处理 (bytes)
-    ASYNC_THRESHOLD = 500 * 1024  # 500KB
+        with SessionLocal() as sync_db:
+            return ingestion.process_document(sync_db, doc_id, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
-    async def prepare_upload(
+    async def _run_inline(self, doc_id: int, chunk_size: Optional[int] = None, chunk_overlap: Optional[int] = None):
+        # 请求自己的会话不能有未提交的写: SQLite 下会锁住库, 让线程里的写入等锁
+        await self.db.commit()
+        return await asyncio.to_thread(self._process_inline, doc_id, chunk_size, chunk_overlap)
+
+    # ============================================================
+    #  文件上传
+    # ============================================================
+    async def submit_upload(
         self,
         kb_id: int,
         user_id: int,
         filename: str,
         file_content: bytes,
+        chunk_size: Optional[int] = None,
+        chunk_overlap: Optional[int] = None,
         is_admin: bool = False,
     ) -> Optional[Tuple[Document, str]]:
-        """准备文件上传 — 保存文件 + 创建 Document 记录 (status=processing)
+        """上传并处理一个文件
 
-        不做文本提取/分块/向量化. 用于 Celery 异步处理的前置步骤.
+        Returns:
+            (document, mode): mode 是 "processed" / "skipped" / "failed" (当场处理) 或 "queued" (交给 Celery);
+            没有权限时返回 None
 
-        Returns: (Document, file_path) 或 None (权限不足)
+        Raises:
+            UnsupportedDocumentError: 文件类型不在支持列表里
         """
-        # 1. 权限检查
         kb = await self._check_kb_owner(kb_id, user_id, is_admin=is_admin)
         if kb is None:
             return None
 
-        # 2. 检查文件类型
-        suffix = Path(filename).suffix.lower()
-        if not suffix:
-            suffix = ".txt"
+        reason = self.processor.unsupported_reason(filename)
+        if reason:
+            raise UnsupportedDocumentError(reason)
 
-        # 3. 保存文件
-        kb_upload_dir = os.path.join(settings.UPLOAD_DIR, "kb_%d" % kb_id)
-        Path(kb_upload_dir).mkdir(parents=True, exist_ok=True)
-        safe_filename = "%s_%s" % (uuid.uuid4().hex[:8], Path(filename).name)
-        file_path = os.path.join(kb_upload_dir, safe_filename)
-
-        with open(file_path, "wb") as f:
-            f.write(file_content)
-
-        file_size = len(file_content)
-
-        # 4. 创建 Document 记录 (status=processing)
+        # 存盘 + 建记录
+        file_path = await asyncio.to_thread(ingestion.save_upload, kb_id, filename, file_content)
         file_type = self.processor.detect_file_type(file_path)
         doc = Document(
             knowledge_base_id=kb_id,
-            filename=filename,
+            filename=Path(filename or "unnamed.txt").name,
             file_path=file_path,
             file_type=file_type,
-            file_size=file_size,
-            status="processing",
+            file_size=len(file_content),
+            status=ingestion.STATUS_PROCESSING,
             total_chunks=0,
         )
         self.db.add(doc)
         await self.db.commit()
         await self.db.refresh(doc)
 
-        return doc, file_path
+        use_size = chunk_size or kb.chunk_size or 500
+        use_overlap = chunk_overlap if chunk_overlap is not None else (kb.chunk_overlap or 0)
+
+        # 大文件交给 Celery —— 前提是 broker 能连上、而且确实有 worker 在跑;
+        # 否则任务排了队也没人处理, 还不如当场处理
+        if len(file_content) > settings.UPLOAD_INLINE_MAX_BYTES:
+            from app.tasks.document_tasks import process_document
+
+            if await asyncio.to_thread(workers_alive) and dispatch(
+                process_document, doc.id, chunk_size=use_size, chunk_overlap=use_overlap
+            ):
+                logger.info("document %d queued for async processing (%d bytes)", doc.id, len(file_content))
+                return doc, ingestion.STATUS_QUEUED_MODE
+
+        # 当场处理 (线程里)
+        result = await self._run_inline(doc.id, use_size, use_overlap)
+        await self.db.refresh(doc)
+        if result is None:
+            return doc, ingestion.STATUS_PROCESSING
+        return doc, result.status
 
     async def process_upload(
         self,
@@ -149,140 +174,47 @@ class DocumentService:
         chunk_overlap: Optional[int] = None,
         is_admin: bool = False,
     ) -> Optional[Document]:
-        """处理文件上传
+        """上传并当场处理 (不经过 Celery)。返回的 document.status 是处理结果。"""
+        submitted = await self.submit_upload(
+            kb_id,
+            user_id,
+            filename,
+            file_content,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            is_admin=is_admin,
+        )
+        return submitted[0] if submitted is not None else None
 
-        流程:
-        1. 检查权限（必须是知识库所有者或管理员）
-        2. 保存文件到磁盘
-        3. 在数据库中创建 Document 记录（状态 pending）
-        4. 提取文本 + 分块 + 向量化 + 建立向量索引
-        5. 更新 Document 状态为 processed
-        """
-        # 1. 权限检查
+    async def prepare_upload(
+        self,
+        kb_id: int,
+        user_id: int,
+        filename: str,
+        file_content: bytes,
+        is_admin: bool = False,
+    ) -> Optional[Tuple[Document, str]]:
+        """只存文件、建一条 processing 记录, 不处理 (兼容旧接口; 新代码用 submit_upload)"""
         kb = await self._check_kb_owner(kb_id, user_id, is_admin=is_admin)
         if kb is None:
             return None
-
-        # 2. 检查文件类型
-        suffix = Path(filename).suffix.lower()
-        if not suffix:
-            suffix = ".txt"
-
-        # 3. 保存文件
-        kb_upload_dir = os.path.join(settings.UPLOAD_DIR, "kb_%d" % kb_id)
-        Path(kb_upload_dir).mkdir(parents=True, exist_ok=True)
-        safe_filename = "%s_%s" % (uuid.uuid4().hex[:8], Path(filename).name)
-        file_path = os.path.join(kb_upload_dir, safe_filename)
-
-        with open(file_path, "wb") as f:
-            f.write(file_content)
-
-        file_size = len(file_content)
-
-        # 4. 创建 Document 记录
-        file_type = self.processor.detect_file_type(file_path)
+        reason = self.processor.unsupported_reason(filename)
+        if reason:
+            raise UnsupportedDocumentError(reason)
+        file_path = await asyncio.to_thread(ingestion.save_upload, kb_id, filename, file_content)
         doc = Document(
             knowledge_base_id=kb_id,
-            filename=filename,
+            filename=Path(filename or "unnamed.txt").name,
             file_path=file_path,
-            file_type=file_type,
-            file_size=file_size,
-            status="processing",
+            file_type=self.processor.detect_file_type(file_path),
+            file_size=len(file_content),
+            status=ingestion.STATUS_PROCESSING,
             total_chunks=0,
         )
         self.db.add(doc)
-        await self.db.flush()
-
-        try:
-            # 5. 提取文本
-            text = self.processor.extract_text(file_path, file_type)
-            doc.content_text = text if len(text) < 500000 else text[:500000]  # 限制大小
-
-            if not text or len(text.strip()) < 10:
-                doc.status = "skipped"
-                doc.total_chunks = 0
-                await self.db.commit()
-                await self.db.refresh(doc)
-                return doc
-
-            # 6. 智能分块
-            use_chunk_size = chunk_size if chunk_size else kb.chunk_size
-            use_chunk_overlap = chunk_overlap if chunk_overlap else kb.chunk_overlap
-            chunks_data = self.processor.split_chunks(
-                text,
-                chunk_size=use_chunk_size,
-                chunk_overlap=use_chunk_overlap,
-            )
-
-            if not chunks_data:
-                doc.status = "processed"
-                doc.total_chunks = 0
-                await self.db.commit()
-                await self.db.refresh(doc)
-                return doc
-
-            # 7. 向量化
-            chunk_texts = [c["content"] for c in chunks_data]
-            vectors = self.embedding.encode(chunk_texts)
-
-            # 8. 写入 Chunk 表 + 向量存储
-            store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
-            metadata_list = []
-            chunk_objs = []
-
-            for i, (chunk_info, vec) in enumerate(zip(chunks_data, vectors)):
-                chunk_obj = Chunk(
-                    document_id=doc.id,
-                    knowledge_base_id=kb_id,
-                    content=chunk_info["content"],
-                    chunk_index=chunk_info["index"],
-                    vector_index=-1,  # 先占位
-                    metadata_="",
-                )
-                self.db.add(chunk_obj)
-                chunk_objs.append(chunk_obj)
-
-                metadata_list.append({
-                    "chunk_id_placeholder": i,
-                    "document_id": doc.id,
-                    "knowledge_base_id": kb_id,
-                    "document_filename": filename,
-                    "content": chunk_info["content"],
-                })
-
-            await self.db.flush()  # 让 chunk_objs 获得真实的 id
-
-            # 更新 metadata 中的 chunk_id
-            for i, chunk_obj in enumerate(chunk_objs):
-                metadata_list[i]["chunk_id"] = chunk_obj.id
-
-            # 添加到向量索引
-            vector_indices = store.add(vectors, metadata_list)
-
-            # 更新 Chunk 的 vector_index
-            for chunk_obj, v_idx in zip(chunk_objs, vector_indices):
-                chunk_obj.vector_index = v_idx
-
-            # 保存向量索引到磁盘
-            self.vector_manager.save(kb_id)
-
-            doc.status = "processed"
-            doc.total_chunks = len(chunk_objs)
-
-            # 更新知识库统计
-            kb.total_documents = (kb.total_documents or 0) + 1
-            kb.total_chunks = (kb.total_chunks or 0) + len(chunk_objs)
-
-            await self.db.commit()
-            await self.db.refresh(doc)
-            return doc
-
-        except Exception as e:
-            doc.status = "error"
-            doc.content_text = str(e)[:2000]
-            await self.db.commit()
-            await self.db.refresh(doc)
-            raise
+        await self.db.commit()
+        await self.db.refresh(doc)
+        return doc, file_path
 
     async def ingest_text(
         self,
@@ -291,90 +223,33 @@ class DocumentService:
         text: str,
         description: Optional[str] = None,
     ) -> Optional[Document]:
-        """把给定文本作为文档入库并建立索引。
-
-        供 Shopify webhook 等「已通过签名 token 授权」的同步场景使用，
-        不校验 owner（授权由调用方保证），但要求目标知识库存在。
-        """
-        result = await self.db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
+        """把一段文本作为文档入库 (webhook 同步进来的订单、商品等)。目标知识库不存在时返回 None。"""
+        kb = await self.db.get(KnowledgeBase, kb_id)
         if kb is None:
             return None
-
         if not text or len(text.strip()) < 10:
             return None
 
         doc = Document(
             knowledge_base_id=kb_id,
-            filename=filename,
+            filename=Path(filename or "unnamed.txt").name,
             file_path=None,
             file_type="txt",
             description=description,
             content_text=text[:500000],
-            status="processing",
+            status=ingestion.STATUS_PROCESSING,
             total_chunks=0,
         )
         self.db.add(doc)
-        await self.db.flush()
-
-        chunks_data = self.processor.split_chunks(
-            text,
-            chunk_size=kb.chunk_size,
-            chunk_overlap=kb.chunk_overlap,
-        )
-        if not chunks_data:
-            doc.status = "processed"
-            await self.db.commit()
-            await self.db.refresh(doc)
-            return doc
-
-        chunk_texts = [c["content"] for c in chunks_data]
-        vectors = self.embedding.encode(chunk_texts)
-
-        store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
-        metadata_list = []
-        chunk_objs = []
-        for i, (chunk_info, vec) in enumerate(zip(chunks_data, vectors)):
-            chunk_obj = Chunk(
-                document_id=doc.id,
-                knowledge_base_id=kb_id,
-                content=chunk_info["content"],
-                chunk_index=chunk_info["index"],
-                vector_index=-1,
-                metadata_="",
-            )
-            self.db.add(chunk_obj)
-            chunk_objs.append(chunk_obj)
-            metadata_list.append({
-                "chunk_id_placeholder": i,
-                "document_id": doc.id,
-                "knowledge_base_id": kb_id,
-                "document_filename": filename,
-                "content": chunk_info["content"],
-            })
-
-        await self.db.flush()
-        for i, chunk_obj in enumerate(chunk_objs):
-            metadata_list[i]["chunk_id"] = chunk_obj.id
-
-        vector_indices = store.add(vectors, metadata_list)
-        for chunk_obj, v_idx in zip(chunk_objs, vector_indices):
-            chunk_obj.vector_index = v_idx
-        self.vector_manager.save(kb_id)
-
-        doc.status = "processed"
-        doc.total_chunks = len(chunk_objs)
-        kb.total_documents = (kb.total_documents or 0) + 1
-        kb.total_chunks = (kb.total_chunks or 0) + len(chunk_objs)
-
         await self.db.commit()
+        await self.db.refresh(doc)
+
+        await self._run_inline(doc.id, kb.chunk_size or 500, kb.chunk_overlap or 0)
         await self.db.refresh(doc)
         return doc
 
     # ============================================================
-    # 查询
+    #  查询
     # ============================================================
     async def list_documents(
         self,
@@ -384,41 +259,29 @@ class DocumentService:
         page_size: int = 20,
     ) -> Tuple[List[Document], int]:
         """获取知识库的文档列表"""
-        # 权限: 统一走 kb_readable（含租户隔离）
         kb = await kb_readable(self.db, kb_id, user_id)
         if kb is None:
             return [], 0
 
         total_result = await self.db.execute(
-            select(func.count()).select_from(Document).where(
-                Document.knowledge_base_id == kb_id
-            )
+            select(func.count()).select_from(Document).where(Document.knowledge_base_id == kb_id)
         )
         total = total_result.scalar()
 
         docs_result = await self.db.execute(
             select(Document)
             .where(Document.knowledge_base_id == kb_id)
-            .order_by(Document.created_at.desc())
+            .order_by(Document.created_at.desc(), Document.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-        docs = docs_result.scalars().all()
-        return docs, total
+        return list(docs_result.scalars().all()), int(total or 0)
 
-    async def get_document(
-        self,
-        doc_id: int,
-        user_id: Optional[int],
-    ) -> Optional[Document]:
+    async def get_document(self, doc_id: int, user_id: Optional[int]) -> Optional[Document]:
         """获取单个文档"""
-        result = await self.db.execute(
-            select(Document).where(Document.id == doc_id)
-        )
-        doc = result.scalars().first()
+        doc = await self.db.get(Document, doc_id)
         if doc is None:
             return None
-
         kb = await kb_readable(self.db, doc.knowledge_base_id, user_id)
         return doc if kb else None
 
@@ -434,9 +297,7 @@ class DocumentService:
         if doc is None:
             return [], 0
 
-        total_result = await self.db.execute(
-            select(func.count()).select_from(Chunk).where(Chunk.document_id == doc_id)
-        )
+        total_result = await self.db.execute(select(func.count()).select_from(Chunk).where(Chunk.document_id == doc_id))
         total = total_result.scalar()
 
         chunks_result = await self.db.execute(
@@ -446,114 +307,68 @@ class DocumentService:
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-        chunks = chunks_result.scalars().all()
-        return chunks, total
+        return list(chunks_result.scalars().all()), int(total or 0)
 
     # ============================================================
-    # 删除
+    #  删除
     # ============================================================
     async def delete_document(self, doc_id: int, user_id: int, is_admin: bool = False) -> bool:
-        """删除文档（仅知识库所有者或管理员）"""
+        """删除文档及其全部分块 (仅知识库所有者或管理员)"""
         doc = await self._check_document_owner(doc_id, user_id, is_admin=is_admin)
         if doc is None:
             return False
 
         kb_id = doc.knowledge_base_id
-        result = await self.db.execute(
-            select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-        )
-        kb = result.scalars().first()
+        ingestion.remove_upload_file(doc.file_path)
 
-        # 删除磁盘文件
-        try:
-            if os.path.isfile(doc.file_path):
-                os.remove(doc.file_path)
-        except Exception:
-            pass
-
-        # 删除 chunks
-        chunks_result = await self.db.execute(
-            select(Chunk).where(Chunk.document_id == doc_id)
-        )
-        chunks = chunks_result.scalars().all()
-        deleted_chunk_count = len(chunks)
-        for chunk in chunks:
-            await self.db.delete(chunk)
-
-        # 删除文档
+        # 直接按条件批量删除 (不经过「先查出来再逐个 delete」: 那种写法在 autoflush=False 时,
+        # 紧接着的查询仍会看到这些行, 以前重建向量索引时就把刚删掉的 chunk 又写了回去)
+        await self.db.execute(delete(Chunk).where(Chunk.document_id == doc_id))
         await self.db.delete(doc)
+        await self.db.flush()
 
-        # 更新知识库统计
-        if kb:
-            kb.total_documents = max(0, (kb.total_documents or 0) - 1)
-            kb.total_chunks = max(0, (kb.total_chunks or 0) - deleted_chunk_count)
-
-        # 重建该知识库的向量索引（简单实现: 删除后下次使用时重新构建）
-        # 因为 chunks 的 vector_index 是全局递增的，所以需要重建
-        if self.vector_manager.has_store(kb_id):
-            self.vector_manager.delete(kb_id)
-            # 重新索引剩余文档的 chunk
-            remaining_result = await self.db.execute(
-                select(Chunk)
-                .where(Chunk.knowledge_base_id == kb_id)
-                .order_by(Chunk.id.asc())
-            )
-            remaining_chunks = remaining_result.scalars().all()
-            if remaining_chunks:
-                # 重新向量化（这里简化处理：只重建向量索引结构）
-                store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
-                texts = [c.content for c in remaining_chunks]
-                vectors = self.embedding.encode(texts)
-                # 根据 document_id 反查 filename
-                doc_map = {}
-                docs_result = await self.db.execute(
-                    select(Document).where(
-                        Document.knowledge_base_id == kb_id
-                    )
-                )
-                for d in docs_result.scalars().all():
-                    doc_map[d.id] = d.filename
-                metas = [
-                    {
-                        "chunk_id": c.id,
-                        "document_id": c.document_id,
-                        "knowledge_base_id": kb_id,
-                        "document_filename": doc_map.get(c.document_id, ""),
-                        "content": c.content,
-                    }
-                    for c in remaining_chunks
-                ]
-                v_indices = store.add(vectors, metas)
-                for c, vi in zip(remaining_chunks, v_indices):
-                    c.vector_index = vi
-                self.vector_manager.save(kb_id)
-
+        await self._refresh_kb_counters(kb_id)
         await self.db.commit()
+        _forget_cached_index(kb_id)
         return True
 
     async def delete_all_for_kb(self, kb_id: int, user_id: int, is_admin: bool = False) -> int:
-        """删除知识库下的所有文档"""
+        """删除知识库下的所有文档 (不含知识库本身)"""
         kb = await self._check_kb_owner(kb_id, user_id, is_admin=is_admin)
         if kb is None:
             return 0
 
-        docs_result = await self.db.execute(
-            select(Document).where(Document.knowledge_base_id == kb_id)
-        )
-        docs = docs_result.scalars().all()
-        count = 0
-        for doc in docs:
-            if await self.delete_document(doc.id, user_id, is_admin=is_admin):
-                count += 1
+        docs = (
+            await self.db.execute(select(Document.id, Document.file_path).where(Document.knowledge_base_id == kb_id))
+        ).all()
+        if not docs:
+            return 0
 
-        # 删除向量存储
-        if self.vector_manager.has_store(kb_id):
-            self.vector_manager.delete(kb_id)
+        await self.db.execute(delete(Chunk).where(Chunk.knowledge_base_id == kb_id))
+        await self.db.execute(delete(Document).where(Document.knowledge_base_id == kb_id))
+        await self._refresh_kb_counters(kb_id)
+        await self.db.commit()
 
-        return count
+        for _doc_id, file_path in docs:
+            ingestion.remove_upload_file(file_path)
+        _forget_cached_index(kb_id)
+        return len(docs)
+
+    async def _refresh_kb_counters(self, kb_id: Optional[int]) -> None:
+        if kb_id is None:
+            return
+        kb = await self.db.get(KnowledgeBase, kb_id)
+        if kb is None:
+            return
+        kb.total_documents = (
+            await self.db.execute(select(func.count(Document.id)).where(Document.knowledge_base_id == kb_id))
+        ).scalar()
+        kb.total_chunks = (
+            await self.db.execute(select(func.count(Chunk.id)).where(Chunk.knowledge_base_id == kb_id))
+        ).scalar()
 
     # ============================================================
-    # 向量搜索
+    #  向量搜索
     # ============================================================
     async def search_in_kb(
         self,
@@ -561,124 +376,28 @@ class DocumentService:
         user_id: Optional[int],
         query_text: str,
         top_k: int = 5,
-        min_score: float = 0.0,
+        min_score: Optional[float] = 0.0,
     ) -> List[Dict[str, Any]]:
-        """在知识库中进行语义搜索"""
-        # 权限检查: 统一走 kb_readable（含租户隔离）
-        kb = await kb_readable(self.db, kb_id, user_id)
-        if kb is None:
-            return []
-
-        # 检查知识库是否有分块
-        total_chunks_result = await self.db.execute(
-            select(func.count()).select_from(Chunk).where(
-                Chunk.knowledge_base_id == kb_id
-            )
+        """在知识库中检索。默认不过滤相关性 (min_score=0), 传 None 用配置里的默认下限。"""
+        hits = await RetrievalService(self.db, self.embedding).search(
+            kb_id, query_text, user_id=user_id, top_k=top_k, min_score=min_score
         )
-        total_chunks = total_chunks_result.scalar()
-        if total_chunks == 0:
-            return []
-
-        # 获取/重建向量索引
-        store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
-
-        # 如果向量索引还没有数据（可能是从磁盘加载或首次使用），需要确保已有 chunk 被索引
-        if store.total() == 0:
-            await self._rebuild_vector_index(kb_id)
-            store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
-            if store.total() == 0:
-                return []
-
-        # 编码查询
-        query_vec = self.embedding.encode_single(query_text)
-        if not query_vec:
-            return []
-
-        # 搜索
-        results = store.search(query_vec, top_k=max(top_k, 1))
-
-        # 组装结果
-        final_results = []
-        for r in results:
-            # store.search 返回 List[Dict]: {"index": int, "score": float, "metadata": Dict}
-            vec_idx = r.get("index")
-            score = r.get("score", 0.0)
-            meta = r.get("metadata") or {}
-
-            if vec_idx is None:
-                continue
-            if score < min_score:
-                continue
-
-            chunk_id = meta.get("chunk_id")
-            doc_id = meta.get("document_id")
-
-            if chunk_id is None:
-                continue
-
-            chunk_result = await self.db.execute(
-                select(Chunk).where(Chunk.id == chunk_id)
-            )
-            chunk = chunk_result.scalars().first()
-            if chunk is None:
-                continue
-            doc_result = await self.db.execute(
-                select(Document).where(Document.id == chunk.document_id)
-            )
-            doc = doc_result.scalars().first()
-
-            final_results.append({
-                "chunk_id": chunk.id,
-                "document_id": chunk.document_id,
-                "knowledge_base_id": kb_id,
-                "content": chunk.content,
-                "score": float(score),
-                "document_filename": doc.filename if doc else None,
-            })
-
-        return final_results
-
-    async def _rebuild_vector_index(self, kb_id: int) -> None:
-        """重建某个知识库的向量索引"""
-        chunks_result = await self.db.execute(
-            select(Chunk)
-            .where(Chunk.knowledge_base_id == kb_id)
-            .order_by(Chunk.id.asc())
-        )
-        chunks = chunks_result.scalars().all()
-        if not chunks:
-            return
-
-        store = self.vector_manager.get_store(kb_id, dim=self.embedding.dim)
-
-        texts = [c.content for c in chunks]
-        vectors = self.embedding.encode(texts)
-
-        # 根据 document_id 反查 filename
-        doc_ids = set(c.document_id for c in chunks)
-        doc_map = {}
-        docs_result = await self.db.execute(
-            select(Document).where(Document.id.in_(doc_ids))
-        )
-        for d in docs_result.scalars().all():
-            doc_map[d.id] = d.filename
-
-        metas = [
+        return [
             {
-                "chunk_id": c.id,
-                "document_id": c.document_id,
-                "knowledge_base_id": kb_id,
-                "document_filename": doc_map.get(c.document_id, ""),
-                "content": c.content,
+                "chunk_id": hit.chunk_id,
+                "document_id": hit.document_id,
+                "knowledge_base_id": hit.knowledge_base_id,
+                "content": hit.content,
+                "score": hit.final_score,
+                "vector_score": hit.vector_score,
+                "document_filename": hit.document_filename,
             }
-            for c in chunks
+            for hit in hits
         ]
-        v_indices = store.add(vectors, metas)
-        for c, vi in zip(chunks, v_indices):
-            c.vector_index = vi
 
-        await self.db.commit()
-        self.vector_manager.save(kb_id)
+    async def _rebuild_vector_index(self, kb_id: int) -> bool:
+        """按当前 embedding 模型重建知识库的向量 (兼容旧名字)"""
+        return await RetrievalService(self.db, self.embedding).rebuild_index(kb_id, user_id=0, is_admin=True)
 
 
-__all__ = ["DocumentService"]
+__all__ = ["DocumentService", "UnsupportedDocumentError"]

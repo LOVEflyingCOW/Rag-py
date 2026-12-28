@@ -11,10 +11,13 @@ fixture 来源（按注册表优先级）:
   2. project_config.yaml 指向的 override plugin（可覆盖同名）
   3. 本文件手动追加的 RAG 特有 fixture（mock_llm_provider）
 """
+
 from __future__ import annotations
 
 import sys
+
 from pathlib import Path
+
 
 # 1) 把 backend 加到 sys.path（保险：bootstrap_plugins 内部也会加，双保险不伤人）
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +32,7 @@ if str(TP_ROOT) not in sys.path:
 
 # 3) 启动通用插件系统：读 yaml → import plugins → 注入 fixtures
 from conftest_plugins import bootstrap_plugins  # noqa: E402
+
 
 _CFG = bootstrap_plugins(__file__, globals())
 
@@ -49,11 +53,11 @@ def mock_llm_provider(monkeypatch):
     except Exception:
         # 非 RAG 项目：直接 yield 一个空 mock，保证 conftest 不炸
         from unittest.mock import MagicMock
+
         yield MagicMock(name="MockLLMProviderFallback")
         return
 
-    mock = MockLLMProvider("mock-test")
-    original = LLMService._build_provider
+    mock = MockLLMProvider()
 
     def _fake_build(self, *a, **kw):
         return mock
@@ -72,6 +76,7 @@ def mock_llm_provider(monkeypatch):
 # ============================================================
 try:
     import allure  # type: ignore
+
     _HAS_ALLURE = True
 except ImportError:  # pragma: no cover - 没装 allure 时走这条
     _HAS_ALLURE = False
@@ -130,9 +135,11 @@ def allure_attach_json():
         # 降级：什么也不做的函数
         def _noop(name: str, data, **kw):
             pass
+
         return _noop
 
     import json as _json
+
     import allure as _allure
 
     def _attach(name: str, data, attachment_type: str = "json"):

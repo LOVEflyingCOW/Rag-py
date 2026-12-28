@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """
 安全模块 — Argon2id 密码哈希 + PyJWT 双 Token 机制
 
@@ -11,36 +9,53 @@ from __future__ import annotations
 5. Token 校验与用户提取
 """
 
-import asyncio
+from __future__ import annotations
+
 import hashlib
+import hmac
 import re
+import threading
 import time
 import uuid
-import warnings
-from datetime import datetime, timedelta
-from typing import Optional, Dict, Any
+
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Tuple
 
 import jwt
+
 from argon2 import PasswordHasher, Type
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import VerificationError
+
+
 try:
     from argon2.exceptions import InvalidHashError
 except ImportError:
     from argon2.exceptions import InvalidHash as InvalidHashError
 
+import contextlib
+
+from app.core.client_ip import UNKNOWN_IP
 from app.core.config import settings
+from app.core.logging import logger
 
 
 # ============================================================
-#  Argon2id 密码哈希
+#  密码哈希
+# ============================================================
+# 现在用 Argon2id。
+# 早期版本用的是 PBKDF2-SHA256, 格式: pbkdf2_sha256$迭代次数$salt$哈希(十六进制)。
+# 换成 argon2 之后旧格式的哈希校验直接返回 False —— 那批用户从此无法登录。
+# 现在 verify_password 认得两种格式; 调用方在登录成功后用 needs_rehash() 判断并升级成 argon2id。
 # ============================================================
 
 _pwd_hasher = PasswordHasher(
-    time_cost=2,        # 迭代次数 (开发: 2, 生产: 3+)
+    time_cost=2,  # 迭代次数 (开发: 2, 生产: 3+)
     memory_cost=16384,  # 16MB (开发: 16MB, 生产: 64MB+)
-    parallelism=2,      # 并行线程
-    type=Type.ID,       # Argon2id
+    parallelism=2,  # 并行线程
+    type=Type.ID,  # Argon2id
 )
+
+_LEGACY_HASH_PREFIX = "pbkdf2_sha256$"
 
 
 def hash_password(password: str) -> str:
@@ -48,36 +63,215 @@ def hash_password(password: str) -> str:
     return _pwd_hasher.hash(password)
 
 
+def is_legacy_password_hash(hashed: str) -> bool:
+    """是不是早期 PBKDF2 格式的哈希"""
+    return isinstance(hashed, str) and hashed.startswith(_LEGACY_HASH_PREFIX)
+
+
+def _verify_pbkdf2_sha256(password: str, hashed: str) -> bool:
+    """校验早期格式的哈希: pbkdf2_sha256$迭代次数$salt$哈希(十六进制)"""
+    try:
+        _, iterations, salt, stored_hex = hashed.split("$", 3)
+        computed = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iterations))
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(computed.hex(), stored_hex.lower())
+
+
 def verify_password(password: str, hashed: str) -> bool:
-    """验证密码是否匹配哈希"""
+    """验证密码是否匹配哈希 (Argon2id 和早期的 PBKDF2 都认)"""
+    if not hashed:
+        return False
+    if is_legacy_password_hash(hashed):
+        return _verify_pbkdf2_sha256(password, hashed)
     try:
         return _pwd_hasher.verify(hashed, password)
-    except (VerifyMismatchError, InvalidHashError):
+    except (VerificationError, InvalidHashError):
+        # VerificationError 覆盖「密码不对」和「哈希根本解不开」(库里存的是坏数据) —— 两种都只是登录失败
         return False
+
+
+def needs_rehash(hashed: str) -> bool:
+    """密码哈希是否应该在用户下次登录成功时升级 (旧算法, 或 argon2 参数已调整)"""
+    if is_legacy_password_hash(hashed):
+        return True
+    try:
+        return _pwd_hasher.check_needs_rehash(hashed)
+    except (VerificationError, InvalidHashError, ValueError):
+        return False
+
+
+# ============================================================
+#  登录失败锁定
+# ============================================================
+# 同一个「用户名 + 客户端 IP」连续失败达到 LOGIN_MAX_FAILURES 次后, 这个组合被锁定
+# LOGIN_LOCKOUT_SECONDS 秒。按 IP 区分, 别人从别处尝试不会把正常用户锁在外面。
+# Redis 可用时跨进程共享计数; 否则只在进程内计数。
+# ============================================================
+
+_login_failures: Dict[str, Deque[float]] = {}  # key -> 失败时间戳 (内存降级)
+_login_failures_lock = threading.Lock()
+_LOGIN_FAILURE_PREFIX = "loginfail:"
+
+
+def login_failure_key(username: str, client_ip: Optional[str] = None) -> str:
+    return "%s:%s" % ((username or "").strip().lower()[:100], client_ip or UNKNOWN_IP)
+
+
+async def _login_failure_count(redis, key: str, window: int) -> int:
+    if redis is not None:
+        try:
+            return int(await redis.get(_LOGIN_FAILURE_PREFIX + key) or 0)
+        except Exception:
+            pass
+    now = time.time()
+    with _login_failures_lock:
+        failures = [t for t in _login_failures.get(key, ()) if t > now - window]
+        if failures:
+            _login_failures[key] = failures
+        else:
+            _login_failures.pop(key, None)
+        return len(failures)
+
+
+async def is_login_blocked(key: str) -> Tuple[bool, int]:
+    """这个「用户名 + IP」当前是否被锁定。返回 (是否锁定, 还剩多少秒)"""
+    if settings.LOGIN_MAX_FAILURES <= 0:
+        return False, 0
+    window = max(settings.LOGIN_LOCKOUT_SECONDS, 1)
+    redis = _redis_client_if_available()
+    count = await _login_failure_count(redis, key, window)
+    if count < settings.LOGIN_MAX_FAILURES:
+        return False, 0
+    if redis is not None:
+        try:
+            ttl = int(await redis.ttl(_LOGIN_FAILURE_PREFIX + key))
+            if ttl > 0:
+                return True, ttl
+        except Exception:
+            pass
+    now = time.time()
+    with _login_failures_lock:
+        failures = _login_failures.get(key, ())
+        last_failure = failures[-1] if failures else now
+    return True, max(1, int(last_failure + window - now))
+
+
+async def record_login_failure(key: str) -> None:
+    """记录一次登录失败"""
+    if settings.LOGIN_MAX_FAILURES <= 0:
+        return
+    window = max(settings.LOGIN_LOCKOUT_SECONDS, 1)
+    redis = _redis_client_if_available()
+    if redis is not None:
+        try:
+            redis_key = _LOGIN_FAILURE_PREFIX + key
+            await redis.incr(redis_key)
+            await redis.expire(redis_key, window)
+            return
+        except Exception:
+            pass
+    with _login_failures_lock:
+        _login_failures.setdefault(key, deque()).append(time.time())
+
+
+async def clear_login_failures(key: str) -> None:
+    """登录成功: 清掉这个「用户名 + IP」的失败计数"""
+    redis = _redis_client_if_available()
+    if redis is not None:
+        with contextlib.suppress(Exception):
+            await redis.delete(_LOGIN_FAILURE_PREFIX + key)
+    with _login_failures_lock:
+        _login_failures.pop(key, None)
+
+
+def _redis_client_if_available():
+    from app.core.redis import get_redis_client, is_redis_available
+
+    if not is_redis_available():
+        return None
+    return get_redis_client()
 
 
 # ============================================================
 #  弱口令黑名单 + 输入黑名单
 # ============================================================
 
-_COMMON_PASSWORDS = frozenset({
-    "123456", "123456789", "12345678", "1234567", "1234567890",
-    "111111", "11111111", "123123", "000000", "112233", "654321",
-    "666666", "888888", "5201314", "100200", "abc123", "aaa123",
-    "password", "password1", "password123", "passw0rd", "passw0rd1",
-    "qwerty", "qwerty123", "1q2w3e4r", "1qaz2wsx", "zaq12wsx", "asd123",
-    "admin", "admin123", "administrator", "root", "toor", "test",
-    "test123", "guest", "letmein", "welcome", "monkey", "dragon",
-    "sunshine", "princess", "football", "master", "login", "secret",
-    "changeme", "default", "iloveyou", "woaini", "superman", "batman",
-    "trustno1", "qwe123", "123qwe", "aa123456", "a123456",
-})
+_COMMON_PASSWORDS = frozenset(
+    {
+        "123456",
+        "123456789",
+        "12345678",
+        "1234567",
+        "1234567890",
+        "111111",
+        "11111111",
+        "123123",
+        "000000",
+        "112233",
+        "654321",
+        "666666",
+        "888888",
+        "5201314",
+        "100200",
+        "abc123",
+        "aaa123",
+        "password",
+        "password1",
+        "password123",
+        "passw0rd",
+        "passw0rd1",
+        "qwerty",
+        "qwerty123",
+        "1q2w3e4r",
+        "1qaz2wsx",
+        "zaq12wsx",
+        "asd123",
+        "admin",
+        "admin123",
+        "administrator",
+        "root",
+        "toor",
+        "test",
+        "test123",
+        "guest",
+        "letmein",
+        "welcome",
+        "monkey",
+        "dragon",
+        "sunshine",
+        "princess",
+        "football",
+        "master",
+        "login",
+        "secret",
+        "changeme",
+        "default",
+        "iloveyou",
+        "woaini",
+        "superman",
+        "batman",
+        "trustno1",
+        "qwe123",
+        "123qwe",
+        "aa123456",
+        "a123456",
+    }
+)
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _BLOCKED_INPUT_MARKERS = (
-    "<script", "javascript:", "onerror=", "onclick=", "onload=",
-    "<img", "<svg", "<iframe", "expression(", "document.cookie",
+    "<script",
+    "javascript:",
+    "onerror=",
+    "onclick=",
+    "onload=",
+    "<img",
+    "<svg",
+    "<iframe",
+    "expression(",
+    "document.cookie",
 )
 
 
@@ -90,9 +284,7 @@ def is_weak_password(password: str) -> bool:
         return True
     if p.lower() in _COMMON_PASSWORDS:
         return True
-    if p.isdigit():
-        return True
-    return False
+    return p.isdigit()
 
 
 def contains_blocked_input(value: str) -> bool:
@@ -134,51 +326,29 @@ def _prune_blacklist() -> None:
 
 
 def revoke_token(token: str, ttl: Optional[int] = None) -> None:
-    """将 Token 加入黑名单（同步版）
+    """将 Token 加入本进程的内存黑名单（同步版）
 
-    ⚠️  硬约束（PHASE6 踩坑教训）：黑名单必须先写内存 dict，保证「撤销后下一毫秒立刻生效」；
-        Redis 只是异步同步副本，任何异常都不能影响内存黑名单的立即可用性。
+    只写内存:
+      - 撤销后立刻在本进程生效, 不依赖 Redis, 也不碰事件循环
+        (以前的实现在这里取事件循环、在「循环没在跑」时 run_until_complete 去 await Redis,
+         在请求处理中调用会直接出问题)
+      - 要让撤销同步到 Redis (多进程部署必须), 用异步版 revoke_token_async
 
     Args:
         token: JWT Token 字符串
-        ttl: 黑名单保留秒数 (默认 = Access Token 有效期 900s)
+        ttl: 黑名单保留秒数 (默认 = Access Token 有效期)
     """
-    import warnings
-
-    token_h = _token_hash(token)
     if ttl is None:
         ttl = settings.JWT_ACCESS_EXPIRE_MINUTES * 60
-
-    # 1) 无条件先写内存（立即可用，不依赖任何中间件）
-    _blacklist[token_h] = time.time() + ttl
+    _blacklist[_token_hash(token)] = time.time() + ttl
     _prune_blacklist()
-
-    # 2) 尽力写 Redis（异步调度 / 同步降级均可），失败只打 warning，不影响结果
-    from app.core.redis import get_redis_client, is_redis_available
-    if is_redis_available():
-        redis = get_redis_client()
-        if redis is not None:
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    loop.create_task(redis.set(_BLACKLIST_PREFIX + token_h, "1", ex=ttl))
-                else:
-                    # 有 loop 但没跑（例如 alembic 脚本），同步等 set 完成
-                    loop.run_until_complete(redis.set(_BLACKLIST_PREFIX + token_h, "1", ex=ttl))
-            except RuntimeError as e:
-                warnings.warn(
-                    f"[revoke_token] 无法同步 Redis 黑名单 (内存已写入): {e}",
-                    stacklevel=2,
-                )
-            except Exception as e:  # noqa: BLE001 - Redis 出错只警告
-                warnings.warn(
-                    f"[revoke_token] Redis.set 异常 (内存已写入): {type(e).__name__}: {e}",
-                    stacklevel=2,
-                )
 
 
 async def revoke_token_async(token: str, ttl: Optional[int] = None) -> None:
-    """异步将 Token 加入黑名单 (推荐在 async 路由中使用)"""
+    """撤销 Token: 先写本进程内存 (立刻生效), 再同步到 Redis (其它进程可见)
+
+    接口里一律用这个版本。
+    """
     token_h = _token_hash(token)
     if ttl is None:
         ttl = settings.JWT_ACCESS_EXPIRE_MINUTES * 60
@@ -186,17 +356,12 @@ async def revoke_token_async(token: str, ttl: Optional[int] = None) -> None:
     _blacklist[token_h] = time.time() + ttl
     _prune_blacklist()
 
-    from app.core.redis import get_redis_client, is_redis_available
-    if is_redis_available():
-        redis = get_redis_client()
-        if redis is not None:
-            try:
-                await redis.set(_BLACKLIST_PREFIX + token_h, "1", ex=ttl)
-            except Exception as e:
-                warnings.warn(
-                    f"[revoke_token_async] Redis.set 异常 (内存已写入): {type(e).__name__}: {e}",
-                    stacklevel=2,
-                )
+    redis = _redis_client_if_available()
+    if redis is not None:
+        try:
+            await redis.set(_BLACKLIST_PREFIX + token_h, "1", ex=ttl)
+        except Exception as e:
+            logger.warning("撤销令牌时写 Redis 失败 (本进程内已生效): %s: %s", type(e).__name__, e)
 
 
 def is_token_revoked(token: str) -> bool:
@@ -227,6 +392,7 @@ async def is_token_revoked_async(token: str) -> bool:
 
     # 再检查 Redis
     from app.core.redis import get_redis_client, is_redis_available
+
     if is_redis_available():
         redis = get_redis_client()
         if redis is not None:
@@ -244,6 +410,7 @@ async def is_token_revoked_async(token: str) -> bool:
 # ============================================================
 #  Access Token (短时, 15min)
 # ============================================================
+
 
 def create_access_token(user_id: int, username: str, roles: Optional[list] = None) -> str:
     """创建 Access Token — 有效期取自 settings.JWT_ACCESS_EXPIRE_MINUTES"""
@@ -263,6 +430,7 @@ def create_access_token(user_id: int, username: str, roles: Optional[list] = Non
 # ============================================================
 #  Refresh Token (长时, 7d)
 # ============================================================
+
 
 def create_refresh_token(user_id: int) -> str:
     """创建 Refresh Token — 有效期取自 settings.JWT_REFRESH_EXPIRE_DAYS"""
@@ -286,15 +454,15 @@ def hash_token(token: str) -> str:
 #  Token 校验
 # ============================================================
 
+
 def decode_token(token: str) -> Optional[Dict[str, Any]]:
     """解码 JWT Token, 返回 payload 或 None"""
     try:
-        payload = jwt.decode(
+        return jwt.decode(
             token,
             settings.SECRET_KEY,
             algorithms=[settings.JWT_ALGORITHM],
         )
-        return payload
     except jwt.ExpiredSignatureError:
         return None
     except jwt.InvalidTokenError:
@@ -397,6 +565,7 @@ async def extract_user_from_refresh_token_async(token: str) -> Optional[Dict[str
 # ============================================================
 #  兼容: 旧版 create_token (Phase 1 测试用)
 # ============================================================
+
 
 def create_token(user_id: int, username: str) -> str:
     """旧版兼容接口 — 等同于 create_access_token"""

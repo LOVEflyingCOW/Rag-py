@@ -1,5 +1,19 @@
-"""默认 API Client 插件：httpx.AsyncClient + ASGITransport，真中间件假 TCP"""
+"""默认 API Client 插件：httpx.AsyncClient + ASGITransport，真中间件假 TCP
+
+通过本插件发出的请求会走完整的中间件栈 (限流 / 审计 / 指标 / 追踪 / 安全头)。
+RAG-PY 的适配点 (新项目没有这些模块时会自动跳过):
+  - 关闭限流: 测试本身会连续发几十个请求, 限流窗口会把用例打成 429。要测限流的用例
+    用 rate_limit_enabled fixture (conftest 里定义) 把开关打开。
+  - Celery 视为不可用 (mock_celery_module): 审计日志直接写库、文档当场处理。
+    否则每个用例的第一次请求都会去探测 broker —— 本机没有 broker 时, Windows 上一次被拒绝的
+    连接要等 2 秒, 加上重试每个用例的收尾要多等 8 秒; 在有 Redis 的 CI 上则会去碰真实的 broker。
+    要测「投递到 Celery」这条路径的用例自己 patch task_dispatch (见 tests/integration/test_task_dispatch.py)。
+  - 数据库依赖覆盖成当前用例的会话。
+"""
+
 from __future__ import annotations
+
+import contextlib
 
 from typing import AsyncGenerator
 
@@ -11,66 +25,41 @@ def _get_proj(cfg: dict, key: str, default):
 
 
 def register_fixtures(registry, cfg: dict) -> None:
-    from httpx import AsyncClient, ASGITransport
+    from httpx import ASGITransport, AsyncClient
     from sqlalchemy.ext.asyncio import AsyncSession
 
     settings_path = _get_proj(cfg, "settings_path", "app.core.config:settings")
     app_module_dotted = _get_proj(cfg, "app_module", "app") + ".main"
     main_app_attr = _get_proj(cfg, "main_app_attr", "app")
-    audit_tasks_module = _get_proj(cfg, "audit_tasks_module", "app.tasks.audit_tasks")
-    audit_task_name = _get_proj(cfg, "audit_task_name", "write_audit_log")
+    task_dispatch_path = _get_proj(cfg, "task_dispatch_path", "app.core.task_dispatch")
+
+    def mock_celery_module(monkeypatch):
+        """Celery 不可用: 应用走本地兜底 (审计直接写库、文档当场处理), 不探测任何 broker"""
+        import importlib
+
+        task_dispatch = importlib.import_module(task_dispatch_path)
+        monkeypatch.setattr(task_dispatch, "celery_available", lambda: False, raising=False)
+        return task_dispatch
 
     async def api_client(
         db_session: AsyncSession,
         override_get_db,
         mock_redis_module,
+        mock_celery_module,
         monkeypatch,
     ) -> AsyncGenerator[AsyncClient, None]:
         settings = import_attr(settings_path)
 
-        # 1) 环境变量 / settings monkeypatch
         for k, v in {
             "APP_DEBUG": False,
             "REDIS_URL": "redis://fake:6379/0",
-            "CELERY_BROKER_URL": "memory://",
-            "CELERY_RESULT_BACKEND": "cache+memory://",
+            # 测试里不限流 (要测限流的用例会通过 rate_limit_enabled fixture 重新打开)
+            "RATE_LIMIT_ENABLED": False,
+            # 测试不碰登录锁定 (要测锁定的用例自己打开)
+            "LOGIN_MAX_FAILURES": 0,
         }.items():
             if hasattr(settings, k):
                 monkeypatch.setattr(settings, k, v)
-
-        # 1b) Mock Celery 审计任务 no-op，避免 delay() 连真 Redis hang 1~2min
-        #     audit 中间件在 dispatch 内 `from app.tasks.audit_tasks import write_audit_log`
-        #     并调用 `.delay()`。Celery 的 @task 返回的是代理对象，直接给代理对象的
-        #     `delay` 打 patch 不生效；必须把模块级符号 `write_audit_log` 整体替换成 no-op，
-        #     这样 `from ... import` 才会拿到我们替换后的对象。
-        try:
-            at_mod = __import__(audit_tasks_module, fromlist=["*"])
-
-            class _NoOpTask:
-                def delay(self, *a, **kw):
-                    return None
-
-                def apply_async(self, *a, **kw):
-                    return None
-
-            monkeypatch.setattr(at_mod, audit_task_name, _NoOpTask(), raising=False)
-        except Exception:
-            pass
-
-        # 1c) 测试环境：拉高限流配额（MemoryStorage 跨用例共享，phase2 会吃满 30 次导致 429）
-        #     通用化设计：尝试 import rate_limit 模块，失败则跳过（非 RAG 项目未必有）
-        try:
-            import importlib as _il
-            rl_mod = _il.import_module("app.core.middleware.rate_limit")
-            if hasattr(rl_mod, "RATE_LIMITS"):
-                # 深拷贝一份再改，避免污染原模块
-                new_limits = {k: dict(v) for k, v in rl_mod.RATE_LIMITS.items()}
-                new_limits["anonymous"] = {"limit": 99999, "window": 60}
-                new_limits["authenticated"] = {"limit": 99999, "window": 60}
-                new_limits["admin"] = {"limit": 99999, "window": 60}
-                monkeypatch.setattr(rl_mod, "RATE_LIMITS", new_limits)
-        except Exception:
-            pass
 
         # 2) 懒加载 FastAPI app（不能模块级 import，否则提前初始化真 DB/Redis）
         m = __import__(app_module_dotted, fromlist=["*"])
@@ -83,8 +72,15 @@ def register_fixtures(registry, cfg: dict) -> None:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as c:
             yield c
+            # RAG-PY 适配点: 审计日志是在后台任务里写库的。关闭 client 之前等它们写完,
+            # 否则可能落到下一个用例里 (业务表在每个用例结束时清空)。新项目没有这个函数就跳过。
+            with contextlib.suppress(Exception):
+                from app.core.middleware.audit import wait_for_pending_audit_writes
+
+                await wait_for_pending_audit_writes(2.0)
 
         # 4) 清理 override
         app.dependency_overrides.pop(get_db_dep, None)
 
+    registry.register("mock_celery_module", mock_celery_module, scope="function")
     registry.register("api_client", api_client, scope="function")
